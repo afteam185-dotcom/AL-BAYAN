@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#071b22">
+  <title>لوحة المدرس - مصحح</title>
+  <link rel="stylesheet" href="./styles/teacher.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <a class="brand" href="./index.html"><img src="./logo.jpeg" alt=""><b>مصحح</b></a>
+      <nav id="teacher-nav">
+        <button class="active" data-view="exams">الامتحانات</button>
+        <button data-view="grading">تحتاج التصحيح</button>
+      </nav>
+    </aside>
+    <main>
+      <header class="topbar">
+        <div><p class="eyebrow">لوحة المدرس</p><h1 id="section-header">جاري التحقق من النطاق...</h1></div>
+        <div class="top-actions"><button id="theme-toggle" class="icon" aria-label="تبديل الوضع">☾</button><button id="refresh" class="refresh">↻ تحديث</button></div>
+      </header>
+      <div id="warning-banner"></div>
+      <div id="teacher-main"><div class="loading"><div class="spinner"></div><p>جاري تهيئة لوحة المدرس...</p></div></div>
+    </main>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast-root"></div>
+  <script type="module" src="./js/teacher.js"></script>
+</body>
+</html>

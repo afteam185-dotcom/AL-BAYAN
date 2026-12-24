@@ -1,0 +1,13 @@
+{
+  "name": "مصحح - منصة الطالب",
+  "short_name": "مصحح",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#071b22",
+  "theme_color": "#071b22",
+  "icons": [
+    { "src": "./logo.jpeg", "sizes": "512x512", "type": "image/jpeg", "purpose": "any" }
+  ]
+}
