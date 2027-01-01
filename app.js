@@ -37,6 +37,7 @@ import {
   writeBatch,
 } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
 import { getFirestore } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-firestore.js";
+import { connectFunctionsEmulator, getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-functions.js";
 import { adminUids, firebaseConfig } from "./firebase-config.js";
 
 const useEmulators = ["localhost", "127.0.0.1"].includes(location.hostname)
@@ -52,9 +53,14 @@ const app = initializeApp(useEmulators
 if (!useEmulators) getAnalytics(app);
 const auth = getAuth(app);
 const db = getFirestore(app);
+const functions = getFunctions(app);
+const submitExamAttemptCall = httpsCallable(functions, "submitExamAttempt");
+const gradeExamAttemptCall = httpsCallable(functions, "gradeExamAttempt");
+const migrateLegacyExamsCall = httpsCallable(functions, "migrateLegacyExams");
 if (useEmulators) {
   connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
   connectFirestoreEmulator(db, "127.0.0.1", 8080);
+  connectFunctionsEmulator(functions, "127.0.0.1", 5001);
 }
 const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: "select_account" });
@@ -99,6 +105,15 @@ const state = {
   warnings: [],
   students: [],
   deviceCounts: {},
+  gradingAttempts: [],
+  selectedGradingExamId: "",
+  selectedGradingAttemptId: "",
+  examProgress: null,
+  examProgressLoading: false,
+  examAttempt: null,
+  examStartedLessonId: "",
+  editingExamKey: null,
+  legacyExamsChecked: false,
   supportTarget: "",
   search: "",
   referralCode: new URLSearchParams(location.search).get("ref") || "",
@@ -122,6 +137,7 @@ let announcementExpiryTimer = null;
 let announcementCarouselTimer = null;
 let chatExpiryTimer = null;
 let supportReplyTimer = null;
+let examAttemptUnsubscribe = null;
 const supportHistoryUpdates = new Set();
 const supportHistoryRooms = new Set();
 const supportPreviewLoads = new Set();
@@ -584,7 +600,7 @@ async function syncAudienceItems(course, collectionName, documents) {
   await commitAudienceIndexOperations(operations);
 }
 
-async function saveEducationRecord(collectionName, existingRecord, data) {
+async function saveEducationRecord(collectionName, existingRecord, data, examAnswerKey = null) {
   const recordRef = existingRecord
     ? doc(db, collectionName, existingRecord.id)
     : doc(collection(db, collectionName));
@@ -606,6 +622,18 @@ async function saveEducationRecord(collectionName, existingRecord, data) {
   for (const audienceKey of previousAudienceKeys) {
     if (!audienceKeys.includes(audienceKey)) {
       batch.delete(audienceContentRef(audienceKey, data.courseId, collectionName, recordRef.id));
+    }
+  }
+  if (collectionName === "lessons") {
+    const answerKeyRef = doc(db, "examAnswerKeys", recordRef.id);
+    if (examAnswerKey) {
+      batch.set(answerKeyRef, {
+        lessonId: recordRef.id,
+        answers: examAnswerKey,
+        updatedAt: serverTimestamp(),
+      });
+    } else if (existingRecord?.type === "exam") {
+      batch.delete(answerKeyRef);
     }
   }
   await batch.commit();
@@ -693,6 +721,7 @@ function studentCommunityCount() {
 function clearSubscriptions() {
   for (const unsubscribe of unsubscribers.values()) unsubscribe();
   unsubscribers.clear();
+  stopExamAttemptListener();
   sharedDataSubscriptionKey = null;
   lessonSubscriptionCourseId = null;
   lessonSubscriptionVersion += 1;
@@ -710,6 +739,41 @@ function clearSubscriptions() {
 function listen(key, reference, next, error = fail) {
   unsubscribers.get(key)?.();
   unsubscribers.set(key, onSnapshot(reference, next, error));
+}
+
+function stopExamAttemptListener() {
+  examAttemptUnsubscribe?.();
+  examAttemptUnsubscribe = null;
+}
+
+function watchExamAttempt(attemptId) {
+  stopExamAttemptListener();
+  if (!attemptId) return;
+  examAttemptUnsubscribe = onSnapshot(doc(db, "examAttempts", attemptId), (snapshot) => {
+    state.examAttempt = snapshot.exists() ? { id: snapshot.id, ...snapshot.data() } : null;
+    render();
+  }, fail);
+}
+
+async function loadStudentExamProgress(lesson) {
+  stopExamAttemptListener();
+  state.examProgress = null;
+  state.examAttempt = null;
+  state.examStartedLessonId = "";
+  state.examProgressLoading = true;
+  render();
+  try {
+    const progressSnapshot = await getDoc(doc(db, "examProgress", `${lesson.id}_${state.user.uid}`));
+    state.examProgress = progressSnapshot.exists()
+      ? { lessonId: lesson.id, ...progressSnapshot.data() }
+      : { lessonId: lesson.id, attemptsUsed: 0, attemptLimit: lesson.attemptLimit };
+    if (state.examProgress.latestAttemptId) watchExamAttempt(state.examProgress.latestAttemptId);
+  } catch (error) {
+    fail(error);
+  } finally {
+    state.examProgressLoading = false;
+    render();
+  }
 }
 
 let publicStatsWrite = "";
@@ -1366,6 +1430,15 @@ async function writeChatMessage(value) {
 function startStudentSession(user, profile) {
   state.user = user;
   state.admin = false;
+  state.gradingAttempts = [];
+  state.selectedGradingExamId = "";
+  state.selectedGradingAttemptId = "";
+  state.examProgress = null;
+  state.examProgressLoading = false;
+  state.examAttempt = null;
+  state.examStartedLessonId = "";
+  state.editingExamKey = null;
+  state.legacyExamsChecked = false;
   state.profile = profile;
   state.device = { status: "active" };
   state.deviceError = "";
@@ -1431,7 +1504,7 @@ onAuthStateChanged(auth, async (user) => {
 });
 
 function brand() {
-  return `<div class="brand"><img src="./logo.jpeg?v=21" alt="شعار AL BAYAN"><span><b>AL BAYAN</b><small>منصة الأستاذ مؤمن مصطفى</small></span></div>`;
+  return `<div class="brand"><img src="./logo.jpeg?v=21" alt="شعار منصة البيان التعليمية"><span><b>AL BAYAN</b><small>منصة الأستاذ مؤمن مصطفى</small></span></div>`;
 }
 
 function loginView() {
@@ -1442,7 +1515,7 @@ function loginView() {
         <div class="story-copy">
           <span class="eyebrow"><span>✦</span> رحلتك التعليمية تبدأ الآن</span>
           <h1>تعلّم بذكاء.<br><span>وتقدّم بثقة.</span></h1>
-          <p>كل منصاتك، دروسك، وإجاباتك في مكان واحد. مساحة تعليمية مصممة لتوصلك لهدفك.</p>
+          <p>منصة البيان التعليمية مع الأستاذ مؤمن مصطفى لتعلّم اللغة العربية أونلاين: دروس مبسطة في النحو والبلاغة والأدب والنصوص والقراءة والتعبير، مع تدريبات واختبارات إلكترونية تفاعلية لطلاب الثانوية العامة.</p>
           <div class="feature-strip">
             <div><span>▤</span><b>محتوى مرتب</b><small>منصة · فصل · درس</small></div>
             <div><span>ϟ</span><b>تعلّم أسرع</b><small>إجابات بنقرة واحدة</small></div>
@@ -1464,6 +1537,15 @@ function loginView() {
         <div class="login-footer">بالمتابعة، أنت توافق على استخدام المنصة بشكل مسؤول.</div>
       </section>
     </div>
+    <section class="login-faq" aria-labelledby="login-faq-title">
+      <h2 id="login-faq-title">أسئلة شائعة عن منصة البيان التعليمية</h2>
+      <div class="login-faq-grid">
+        <article><h3>من هو مدرس اللغة العربية على منصة البيان؟</h3><p>يقدّم الأستاذ مؤمن مصطفى (Moamen Mostafa) محتوى تعليمياً مبسطاً في اللغة العربية لطلاب المرحلة الثانوية.</p></article>
+        <article><h3>ما فروع اللغة العربية التي تشملها الدروس؟</h3><p>يعرض المحتوى المتاح دروساً وتدريبات في النحو والبلاغة والأدب والنصوص والقراءة والتعبير، إلى جانب حل أسئلة مرتبطة بالدروس.</p></article>
+        <article><h3>هل توجد امتحانات إلكترونية للغة العربية؟</h3><p>نعم، تتوفر اختبارات تفاعلية لطلاب الثانوية العامة بأسئلة اختيارية ومقالية؛ تظهر نتيجة الاختيار بعد التسليم، ويصحح المشرف الإجابات المقالية.</p></article>
+        <article><h3>كيف أسجل الدخول إلى منصة البيان؟</h3><p>استخدم زر المتابعة بحساب Google أو دخول الطالب بالكود الرقمي. الحساب الجديد يكمل بياناته الدراسية بعد تسجيل الدخول.</p></article>
+      </div>
+    </section>
   </div>`;
 }
 
@@ -1498,11 +1580,11 @@ function accessView(title, body) {
 function sidebar() {
   const items = [
     ["home", "الرئيسية", "⌂"],
-    ["learning", "التعلّم", "▤"],
+    ["learning", "امتحاناتك", "▤"],
     ["chat", "شات الطلاب", "◌"],
     ["support", state.admin ? "محادثات الطلاب" : "تواصل مع المشرف", "?"],
     ["updates", "إعلانات المشرف", "▧"],
-    ...(state.admin ? [["admin", "إدارة المنصة", "♢"]] : []),
+    ...(state.admin ? [["grading", "التصحيح", "✓"], ["admin", "إدارة المنصة", "♢"]] : []),
   ];
   return `<aside class="sidebar">${brand()}<div class="side-label">القائمة الرئيسية</div>
     <nav class="side-nav">${items.map(([id, label, icon]) => `<button class="nav-item ${state.nav === id ? "active" : ""}" data-nav="${id}"><span class="nav-icon">${icon}</span><span>${h(label)}</span>${id === "updates" && state.announcements.length ? `<span class="nav-count">${state.announcements.length}</span>` : ""}</button>`).join("")}</nav>
@@ -1523,6 +1605,7 @@ function shell(content) {
     chat: "شات الطلاب",
     support: state.admin ? "محادثات الطلاب" : "تواصل مع المشرف",
     updates: "إعلانات المشرف",
+    grading: "التصحيح",
     admin: "إدارة المنصة",
   }[state.nav] || "الرئيسية";
   return `<div class="app-shell">${sidebar()}<main class="main-area">
@@ -1550,6 +1633,8 @@ function render() {
   } else {
     root.innerHTML = shell(pageView());
   }
+  const lessonForm = root.querySelector('form[data-form="lesson"]');
+  if (lessonForm) updateLessonTypeFields(lessonForm);
 }
 
 function pageView() {
@@ -1559,6 +1644,7 @@ function pageView() {
     case "chat": return chatView(false);
     case "support": return chatView(true);
     case "updates": return announcementsView();
+    case "grading": return state.admin ? gradingView() : dashboardView();
     case "admin": return state.admin ? adminView() : dashboardView();
     default: return dashboardView();
   }
@@ -1695,9 +1781,73 @@ function platformsView() {
   </div>`;
 }
 
+function examResultView(attempt) {
+  const questions = Array.isArray(attempt.questionResults) ? attempt.questionResults : [];
+  const correctCount = questions.filter((question) => question.choicePoints > 0 && question.isCorrect).length;
+  const wrongCount = questions.filter((question) => question.choicePoints > 0 && !question.isCorrect).length;
+  const pendingEssay = attempt.status !== "graded";
+  const provisionalPercentage = attempt.choiceMaxScore > 0
+    ? Math.round((Number(attempt.choiceScore || 0) / attempt.choiceMaxScore) * 100)
+    : null;
+  return `<section class="exam-result panel">
+    <div class="exam-result-summary"><span class="eyebrow">${pendingEssay ? "النتيجة الأولية" : "النتيجة النهائية"}</span>
+      <h2>${pendingEssay ? "تم تسليم الامتحان" : `الدرجة: ${attempt.finalScore} من ${attempt.maxScore}`}</h2>
+      <div class="exam-result-counts">${attempt.choiceMaxScore > 0 ? `<span class="correct-count">✓ ${correctCount} إجابة صحيحة</span><span class="wrong-count">✕ ${wrongCount} إجابة خاطئة</span><span>${attempt.choiceScore} من ${attempt.choiceMaxScore} في الاختيار</span>` : ""}</div>
+      ${pendingEssay
+        ? `<p>${provisionalPercentage === null ? "النسبة ستظهر بعد تصحيح الإجابات المقالية." : `النسبة المؤقتة للاختيار: ${provisionalPercentage}%`} — المقالي بانتظار تصحيح المشرف.</p>`
+        : `<strong class="exam-final-percentage">${attempt.finalPercentage}%</strong>`}
+    </div>
+    <div class="exam-result-questions">${questions.map((question, index) => `<article class="exam-result-question">
+      <span class="exam-result-status ${question.isCorrect === true ? "is-correct" : question.isCorrect === false ? "is-wrong" : ""}">${question.isCorrect === true ? "صحيح" : question.isCorrect === false ? "غير صحيح" : "مقالي"}</span>
+      <h3>س${index + 1}: ${h(question.prompt)}</h3>
+      ${question.choicePoints > 0 ? `<div class="exam-result-options">${question.options.map((option, optionIndex) => `<div class="exam-result-option ${optionIndex === question.correctOptionIndex ? "is-correct" : optionIndex === question.selectedOptionIndex ? "is-wrong" : ""}">${h(option)}${optionIndex === question.correctOptionIndex ? " ✓" : ""}</div>`).join("")}</div>` : ""}
+      ${question.essayPoints > 0 ? `<div class="exam-essay-review"><p><b>${h(question.essayPrompt || question.prompt)}</b></p><div><span>إجابتك</span><p>${h(question.essayAnswer || "لم تُكتب إجابة.")}</p></div><div><span>الإجابة النموذجية</span><p>${h(question.modelAnswer)}</p></div><small>${attempt.status === "graded" ? `درجة المقالي: ${question.essayScore} من ${question.essayPoints}` : "بانتظار تصحيح المشرف"}</small></div>` : ""}
+    </article>`).join("")}</div>
+  </section>`;
+}
+
+function examLessonView(lesson) {
+  const questions = Array.isArray(lesson.questions) ? lesson.questions : [];
+  const attempt = state.examAttempt?.lessonId === lesson.id ? state.examAttempt : null;
+  const progress = state.examProgress?.lessonId === lesson.id ? state.examProgress : null;
+  const attemptsUsed = Number(progress?.attemptsUsed || 0);
+  const attemptLimit = Number(lesson.attemptLimit || progress?.attemptLimit || 1);
+  const hasAttemptsLeft = attemptsUsed < attemptLimit;
+  const isStarted = state.examStartedLessonId === lesson.id;
+  const maxScore = questions.reduce((sum, question) =>
+    sum + Number(question.choicePoints || 0) + Number(question.essayPoints || 0), 0);
+  const heading = `<div class="learning-breadcrumb"><button class="text-button" data-action="back-lessons">${h(state.selectedCourse?.title || "")}</button> ← <b>${h(lesson.title)}</b>${state.admin ? `<button class="text-button" data-action="edit-lesson" data-lesson="${h(lesson.id)}">تعديل الامتحان</button>` : ""}</div>
+    <div class="lesson-heading exam-lesson-heading"><div class="lesson-symbol">▣</div><div><span class="eyebrow">امتحان</span><h1>${h(lesson.title)}</h1></div><span class="pill">${questions.length} سؤال · ${maxScore} درجة</span></div>`;
+  if (lesson.examVersion !== 1) {
+    return `<div class="learning-page">${heading}<div class="exam-unavailable panel">${emptyState("▣", state.admin ? "الامتحان يحتاج إلى إعداد" : "الامتحان قيد الإعداد", state.admin ? "افتح التعديل لإضافة اختيارات أو أسئلة مقالية والإجابات النموذجية." : "سيصبح الامتحان متاحًا بعد أن يجهزه المشرف. لا تظهر الإجابات قبل تسليم الامتحان.", state.admin ? `<button class="button button-primary" data-action="edit-lesson" data-lesson="${h(lesson.id)}">إعداد الامتحان</button>` : "")}</div></div>`;
+  }
+  if (state.admin) {
+    return `<div class="learning-page">${heading}<p class="muted">معاينة أسئلة الامتحان. مفاتيح الإجابات النموذجية لا تظهر في هذه الصفحة.</p><div class="exam-question-list">${questions.map((question, index) => `<article class="exam-question-preview"><b>س${index + 1} · ${question.choicePoints + question.essayPoints} درجة</b><h3>${h(question.prompt)}</h3>${question.options?.length ? `<ul>${question.options.map((option) => `<li>${h(option)}</li>`).join("")}</ul>` : ""}${question.essayPoints > 0 ? `<p>${h(question.essayPrompt || question.prompt)}</p>` : ""}</article>`).join("")}</div></div>`;
+  }
+  if (state.examProgressLoading && !progress) {
+    return `<div class="learning-page">${heading}<div class="panel"><p>جارٍ تحميل محاولاتك...</p></div></div>`;
+  }
+  if (isStarted) {
+    return `<div class="learning-page">${heading}<p class="exam-note">المحاولة ${attemptsUsed + 1} من ${attemptLimit}. لا تظهر الإجابات الصحيحة إلا بعد التسليم.</p>
+      <form class="exam-attempt-form" data-form="exam-attempt" data-lesson="${h(lesson.id)}">
+        ${questions.map((question, index) => `<article class="exam-question-card panel"><span class="exam-question-number">السؤال ${index + 1}</span><h2>${h(question.prompt)}</h2>
+          ${question.options?.length ? `<fieldset class="exam-choice-list"><legend>اختر الإجابة الصحيحة</legend>${question.options.map((option, optionIndex) => `<label class="exam-choice-option"><input type="radio" name="exam-choice-${h(question.id)}" value="${optionIndex}"><span>${h(option)}</span></label>`).join("")}</fieldset>` : ""}
+          ${question.essayPoints > 0 ? `<label class="exam-answer-label">${h(question.essayPrompt || question.prompt)}<textarea name="exam-essay-${h(question.id)}" rows="5" maxlength="2000" placeholder="اكتب إجابتك هنا..."></textarea></label>` : ""}
+        </article>`).join("")}
+        <button class="button button-primary exam-submit-button" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ تسليم الامتحان..." : "تسليم الامتحان"}</button>
+      </form></div>`;
+  }
+  return `<div class="learning-page">${heading}
+    ${attempt ? examResultView(attempt) : ""}
+    <section class="exam-start-card panel"><div><span class="eyebrow">محاولات الامتحان</span><h2>${attempt ? "هل تريد بدء محاولة جديدة؟" : "ابدأ الامتحان عندما تكون مستعدًا"}</h2><p>استخدمت ${attemptsUsed} من ${attemptLimit} محاولة. بعد التسليم سيصحح الاختيار تلقائيًا، وتُعرض النتيجة الأولية فورًا.</p></div>
+      ${hasAttemptsLeft ? `<button class="button button-primary" data-action="start-exam">ابدأ المحاولة ${attemptsUsed + 1} ←</button>` : `<span class="pill">اكتملت المحاولات المسموحة</span>`}
+    </section></div>`;
+}
+
 function lessonView() {
   const lesson = state.lessons.find((item) => item.id === state.selectedLesson?.id)
     || state.selectedLesson;
+  if (lesson.type === "exam") return examLessonView(lesson);
   const chapter = state.chapters.find((item) => item.id === lesson.chapterId)
     || state.chapters.find((item) =>
       Number(item.number) === Number(lesson.chapterNumber)
@@ -1790,6 +1940,47 @@ function adminView() {
     <div class="student-table-wrap"><table class="student-table"><thead><tr><th>الطالب والبريد</th><th>كود الدعوة</th><th>الهاتف</th><th>الصف / المسار</th><th>الحالة</th><th>إجراءات</th></tr></thead><tbody>${students.map((student) => `<tr><td><div class="student-name"><span class="avatar tiny">${h(student.fullName?.slice(0, 1))}</span><span class="student-identity"><b>${h(student.fullName)}</b><small>${h(student.email)}</small></span></div></td><td><span class="code">${h(student.studentCode || "—")}</span></td><td dir="ltr">${h(student.phone)}</td><td>${h(student.grade)} · ${h(student.track)}</td><td><span class="status-pill ${student.isActive ? "status-active" : "status-banned"}">${student.isActive ? "نشط" : "محظور"}</span></td><td><div class="table-actions"><button title="تحذير" data-warning="${h(student.id)}">▧</button>${student.isActive ? `<button class="danger-icon" title="حظر" data-ban="${h(student.id)}">♢</button>` : ""}</div></td></tr>`).join("")}</tbody></table>${students.length ? "" : emptyState("♧", "لا توجد حسابات", "ستظهر الحسابات المسجلة هنا.")}</div></section></div>`;
 }
 
+function listenGradingAttempts() {
+  if (!state.admin || state.nav !== "grading") return;
+  listen("grading-attempts", query(
+    collection(db, "examAttempts"),
+    where("status", "==", "pending_essay"),
+  ), (snapshot) => {
+    state.gradingAttempts = snapshot.docs.map((item) => ({ id: item.id, ...item.data() }));
+    if (!state.gradingAttempts.some((item) => item.id === state.selectedGradingAttemptId)) {
+      state.selectedGradingAttemptId = "";
+    }
+    if (!state.gradingAttempts.some((item) => item.lessonId === state.selectedGradingExamId)) {
+      state.selectedGradingExamId = "";
+    }
+    render();
+  });
+}
+
+function gradingView() {
+  const attemptsByExam = new Map();
+  for (const attempt of state.gradingAttempts) {
+    if (!attemptsByExam.has(attempt.lessonId)) attemptsByExam.set(attempt.lessonId, []);
+    attemptsByExam.get(attempt.lessonId).push(attempt);
+  }
+  const selectedAttempts = attemptsByExam.get(state.selectedGradingExamId) || [];
+  const selectedAttempt = selectedAttempts.find((item) => item.id === state.selectedGradingAttemptId);
+  const essayQuestions = selectedAttempt?.questionResults
+    ?.filter((question) => Number(question.essayPoints) > 0) || [];
+  const selectedExamTitle = selectedAttempts[0]?.lessonTitle || "";
+  return `<div class="grading-page"><div class="page-title-row"><div><span class="eyebrow">مركز المشرف</span><h1>تصحيح الامتحانات</h1><p>راجع إجابات الطلاب المقالية، وقارنها بالإجابة النموذجية ثم أدخل الدرجة.</p></div></div>
+    ${selectedAttempt ? `<button class="text-button" data-action="back-grading-attempts">← قائمة الطلاب</button><section class="panel grading-student-heading"><span class="eyebrow">${h(selectedExamTitle)} · المحاولة ${selectedAttempt.attemptNumber}</span><h2>${h(selectedAttempt.studentName || "طالب")}</h2></section>
+      <form class="grading-form" data-form="grade-essay" data-attempt="${h(selectedAttempt.id)}">
+        ${essayQuestions.map((question, index) => `<article class="grading-question panel"><span class="exam-question-number">السؤال ${index + 1} · الدرجة من ${question.essayPoints}</span><h3>${h(question.essayPrompt || question.prompt)}</h3><div class="grading-answer"><span>إجابة الطالب</span><p>${h(question.essayAnswer || "لم يكتب الطالب إجابة.")}</p></div><div class="grading-answer model-answer"><span>الإجابة النموذجية</span><p>${h(question.modelAnswer)}</p></div><label>درجة الطالب<input type="number" name="essay-grade-${h(question.id)}" min="0" max="${h(question.essayPoints)}" step="0.01" value="${question.essayScore || ""}" required></label></article>`).join("")}
+        <button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ حفظ التصحيح..." : "حفظ التصحيح"}</button>
+      </form>`
+      : state.selectedGradingExamId ? `<button class="text-button" data-action="back-grading-exams">← قائمة الامتحانات</button><h2>${h(selectedExamTitle || "إجابات الطلاب")}</h2>
+        ${selectedAttempts.length ? `<div class="grading-student-list">${selectedAttempts.map((attempt) => `<button class="grading-student-row" data-action="select-grading-attempt" data-attempt="${h(attempt.id)}"><span class="avatar">${h((attempt.studentName || "ط").slice(0, 1))}</span><span><b>${h(attempt.studentName || "طالب")}</b><small>المحاولة ${attempt.attemptNumber} · ${h(timestampText(attempt.submittedAt, true))}</small></span><span>تصحيح ${attempt.questionResults.filter((question) => Number(question.essayPoints) > 0).length} سؤال مقالي ←</span></button>`).join("")}</div>` : emptyState("✓", "لا توجد إجابات مقالية بانتظار التصحيح", "ستظهر هنا المحاولات التي تحتوي على أسئلة مقالية.")}
+      </div>`
+      : state.gradingAttempts.length ? `<div class="grading-exam-list">${[...attemptsByExam.entries()].map(([lessonId, attempts]) => `<button class="grading-exam-row" data-action="select-grading-exam" data-exam="${h(lessonId)}"><span class="lesson-symbol">▣</span><span><b>${h(attempts[0].lessonTitle || "امتحان")}</b><small>${attempts.length} إجابة بانتظار التصحيح</small></span><span>←</span></button>`).join("")}</div>`
+        : emptyState("✓", "لا توجد إجابات مقالية بانتظار التصحيح", "تظهر المحاولات هنا بعد تسليم الطلاب امتحانًا يحتوي على أسئلة مقالية.")}</div>`;
+}
+
 function maybeShowShareReturnConfirmation() {
   const params = new URLSearchParams(location.search);
   if (params.get("wa") !== "1" || !state.user || !state.profile?.isActive) return;
@@ -1849,21 +2040,241 @@ function modalView() {
     const titleValue = lesson?.title || "";
     const typeValue = lesson?.type || "lesson";
     const entries = lesson?.entries || [];
+    const legacyQuestions = entries.map((entry, index) => ({
+      id: `legacy_${index + 1}`,
+      type: "essay",
+      prompt: entry.question || "",
+      options: [],
+      essayPrompt: entry.question || "",
+      choicePoints: 0,
+      essayPoints: 1,
+    }));
+    const examQuestions = lesson?.questions?.length ? lesson.questions : legacyQuestions;
+    const examAnswerKeys = state.editingExamKey?.answers
+      || Object.fromEntries(entries.map((entry, index) => [
+        `legacy_${index + 1}`,
+        { correctOptionIndex: null, modelAnswer: entry.answer || "" },
+      ]));
+    const examQuestionCount = Math.min(MAX_LESSON_QUESTIONS, Math.max(1, examQuestions.length || 1));
     const translationEnabled = lesson
       ? lesson.translationEnabled !== false
       : state.selectedCourse?.translationEnabled !== false;
     const inputCount = Math.min(MAX_LESSON_QUESTIONS, Math.max(3, entries.length || 3));
     return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>${lesson ? "تعديل درس أو امتحان" : "إضافة درس أو امتحان"}</h2><button class="icon-button" data-action="close-modal">×</button></div><p class="muted">${h(state.selectedCourse?.title || "")}</p>${state.chapters.length ? `<form class="form-grid lesson-form" data-form="lesson">
       <label>الفصل<select name="chapterId" required>${state.chapters.map((chapter) => `<option value="${h(chapter.id)}" ${chapterId === chapter.id ? "selected" : ""}>${h(chapter.title)}</option>`).join("")}</select></label>
-      <label>اسم الدرس / الامتحان<input name="title" required placeholder="مثال: الدرس الأول" value="${h(titleValue)}"></label><label>نوع المحتوى<select name="type"><option value="lesson" ${typeValue === "lesson" ? "selected" : ""}>درس</option><option value="exam" ${typeValue === "exam" ? "selected" : ""}>امتحان</option></select></label><label class="check-item"><input type="checkbox" name="translationEnabled" ${translationEnabled ? "checked" : ""}><span>السماح بترجمة محتوى هذا الدرس أو الامتحان تلقائياً</span></label>
-      <div class="question-fields">${Array.from({ length: inputCount }, (_, index) => questionFields(index, entries[index]?.question || "", entries[index]?.answer || "")).join("")}</div>
-      <button type="button" class="text-button" data-action="add-question" ${inputCount >= MAX_LESSON_QUESTIONS || state.busy ? "disabled" : ""}>＋ إضافة سؤال</button><button class="button button-primary" ${state.busy ? "disabled" : ""}>${lesson ? "حفظ التعديلات" : "حفظ المحتوى"}</button></form>` : `<div class="empty-state"><p>أنشئ فصلاً أولاً، ثم أضف الدروس والامتحانات بداخله.</p><button class="button button-primary" data-action="add-chapter">＋ إضافة فصل</button></div>`}</section></div>`;
+      <label>اسم الدرس / الامتحان<input name="title" required placeholder="مثال: الدرس الأول" value="${h(titleValue)}"></label><label>نوع المحتوى<select name="type" data-lesson-type><option value="lesson" ${typeValue === "lesson" ? "selected" : ""}>درس</option><option value="exam" ${typeValue === "exam" ? "selected" : ""}>امتحان</option></select></label><label class="check-item"><input type="checkbox" name="translationEnabled" ${translationEnabled ? "checked" : ""}><span>ترجمة الدروس فقط؛ لا تُترجم أسئلة الامتحان</span></label>
+      <div data-lesson-standard-fields ${typeValue === "lesson" ? "" : "hidden"}><div class="question-fields">${Array.from({ length: inputCount }, (_, index) => questionFields(index, entries[index]?.question || "", entries[index]?.answer || "")).join("")}</div>
+      <button type="button" class="text-button" data-action="add-question" ${inputCount >= MAX_LESSON_QUESTIONS || state.busy ? "disabled" : ""}>＋ إضافة سؤال</button></div>
+      <div class="exam-builder-fields" data-exam-builder-fields ${typeValue === "exam" ? "" : "hidden"}>
+        <label>عدد المحاولات المسموح بها<input type="number" name="examAttemptLimit" min="1" max="100" step="1" value="${h(lesson?.attemptLimit || 1)}" required></label>
+        <div class="exam-question-list" data-exam-question-list>${Array.from({ length: examQuestionCount }, (_, index) => examQuestionFields(
+          index,
+          examQuestions[index] || {},
+          examAnswerKeys[examQuestions[index]?.id] || {},
+        )).join("")}</div>
+        <button type="button" class="text-button" data-action="add-exam-question" ${examQuestionCount >= MAX_LESSON_QUESTIONS || state.busy ? "disabled" : ""}>＋ إضافة سؤال</button>
+      </div><button class="button button-primary" ${state.busy ? "disabled" : ""}>${lesson ? "حفظ التعديلات" : "حفظ المحتوى"}</button></form>` : `<div class="empty-state"><p>أنشئ فصلاً أولاً، ثم أضف الدروس والامتحانات بداخله.</p><button class="button button-primary" data-action="add-chapter">＋ إضافة فصل</button></div>`}</section></div>`;
   }
   return "";
 }
 
 function questionFields(index, question = "", answer = "") {
   return `<div class="question-entry"><b>سؤال ${index + 1}</b><label>السؤال<textarea name="question-${index}" rows="2" ${index === 0 ? "required" : ""} placeholder="اكتب السؤال...">${h(question)}</textarea></label><label>الإجابة<textarea name="answer-${index}" rows="2" ${index === 0 ? "required" : ""} placeholder="اكتب الإجابة...">${h(answer)}</textarea></label></div>`;
+}
+
+function examQuestionFields(index, question = {}, answerKey = {}) {
+  const type = ["choice", "essay", "mixed"].includes(question.type) ? question.type : "choice";
+  const options = Array.isArray(question.options) && question.options.length >= 2
+    ? question.options.slice(0, 8)
+    : ["", ""];
+  const correctIndex = Number.isInteger(answerKey.correctOptionIndex) ? answerKey.correctOptionIndex : 0;
+  const choiceEnabled = type !== "essay";
+  const essayEnabled = type !== "choice";
+  const choicePoints = Number(question.choicePoints) || (choiceEnabled ? 1 : 0);
+  const essayPoints = Number(question.essayPoints) || (essayEnabled ? 1 : 0);
+  const essayPrompt = question.essayPrompt || (type === "essay" ? question.prompt : "");
+  return `<article class="exam-question-entry" data-exam-question>
+    <div class="exam-question-heading"><b data-question-title>السؤال ${index + 1}</b><div><button type="button" class="text-button" data-action="move-exam-question-up">↑</button><button type="button" class="text-button" data-action="move-exam-question-down">↓</button><button type="button" class="text-button danger" data-action="remove-exam-question">حذف</button></div></div>
+    <input type="hidden" data-exam-field="id" name="exam-id-${index}" value="${h(question.id || newExamQuestionId())}">
+    <label>نوع السؤال<select data-exam-type data-exam-field="type" name="exam-type-${index}"><option value="choice" ${type === "choice" ? "selected" : ""}>اختياري</option><option value="essay" ${type === "essay" ? "selected" : ""}>مقالي</option><option value="mixed" ${type === "mixed" ? "selected" : ""}>اختياري ومقالي</option></select></label>
+    <label>السؤال<textarea data-exam-field="prompt" name="exam-prompt-${index}" rows="3" maxlength="1000" required placeholder="اكتب نص السؤال...">${h(question.prompt || "")}</textarea></label>
+    <div class="exam-choice-fields" data-exam-choice-fields ${choiceEnabled ? "" : "hidden"}>
+      <b>الاختيارات — اختر الإجابة الصحيحة</b>
+      <div class="exam-options" data-exam-options>${options.map((option, optionIndex) => `<div class="exam-option-row"><label class="exam-correct-option"><input type="radio" data-exam-field="correct" name="exam-correct-${index}" value="${optionIndex}" ${optionIndex === correctIndex ? "checked" : ""} ${choiceEnabled && optionIndex === 0 ? "required" : ""}><span>${optionIndex + 1}</span></label><input type="text" data-exam-field="option" name="exam-option-${index}-${optionIndex}" maxlength="250" value="${h(option)}" required ${choiceEnabled ? "" : "disabled"} placeholder="اكتب الاختيار ${optionIndex + 1}"><button type="button" class="icon-button" data-action="remove-exam-option" aria-label="حذف الاختيار">×</button></div>`).join("")}</div>
+      <button type="button" class="text-button" data-action="add-exam-option" ${options.length >= 8 ? "disabled" : ""}>＋ إضافة اختيار</button>
+      <label>درجة الاختيار<input type="number" data-exam-field="choice-points" name="exam-choice-points-${index}" min="0.01" max="1000" step="0.01" value="${choicePoints}" required ${choiceEnabled ? "" : "disabled"}></label>
+    </div>
+    <div class="exam-essay-fields" data-exam-essay-fields ${essayEnabled ? "" : "hidden"}>
+      <label data-exam-essay-prompt-label ${type === "mixed" ? "" : "hidden"}>المطلوب في الإجابة المقالية<textarea data-exam-field="essay-prompt" name="exam-essay-prompt-${index}" rows="2" maxlength="1000" required ${type === "mixed" ? "" : "disabled"} placeholder="اكتب المطلوب مقاليًا...">${h(essayPrompt)}</textarea></label>
+      <label>الإجابة النموذجية<textarea data-exam-field="model-answer" name="exam-model-answer-${index}" rows="3" maxlength="1000" required ${essayEnabled ? "" : "disabled"} placeholder="اكتب الإجابة النموذجية...">${h(answerKey.modelAnswer || "")}</textarea></label>
+      <label>درجة المقالي<input type="number" data-exam-field="essay-points" name="exam-essay-points-${index}" min="0.01" max="1000" step="0.01" value="${essayPoints}" required ${essayEnabled ? "" : "disabled"}></label>
+    </div>
+  </article>`;
+}
+
+function newExamQuestionId() {
+  return `q_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function reindexExamQuestion(card, index) {
+  card.dataset.questionIndex = String(index);
+  card.querySelector("[data-question-title]").textContent = `السؤال ${index + 1}`;
+  const optionRows = [...card.querySelectorAll(".exam-option-row")];
+  for (const [optionIndex, row] of optionRows.entries()) {
+    const correct = row.querySelector('[data-exam-field="correct"]');
+    const option = row.querySelector('[data-exam-field="option"]');
+    correct.name = `exam-correct-${index}`;
+    correct.value = String(optionIndex);
+    correct.required = optionIndex === 0 && card.querySelector("[data-exam-type]").value !== "essay";
+    option.name = `exam-option-${index}-${optionIndex}`;
+    row.querySelector(".exam-correct-option span").textContent = String(optionIndex + 1);
+    row.querySelector('[data-action="remove-exam-option"]').disabled = optionRows.length <= 2;
+  }
+  const addOption = card.querySelector('[data-action="add-exam-option"]');
+  if (addOption) addOption.disabled = optionRows.length >= 8;
+  for (const field of card.querySelectorAll("[data-exam-field]")) {
+    const kind = field.dataset.examField;
+    if (kind === "id" || kind === "prompt" || kind === "type"
+      || kind === "choice-points" || kind === "essay-prompt"
+      || kind === "model-answer" || kind === "essay-points") {
+      const suffix = {
+        id: "id",
+        prompt: "prompt",
+        type: "type",
+        "choice-points": "choice-points",
+        "essay-prompt": "essay-prompt",
+        "model-answer": "model-answer",
+        "essay-points": "essay-points",
+      }[kind];
+      field.name = `exam-${suffix}-${index}`;
+    }
+  }
+}
+
+function reindexExamBuilder(form) {
+  const cards = [...form.querySelectorAll("[data-exam-question]")];
+  cards.forEach((card, index) => {
+    reindexExamQuestion(card, index);
+    card.querySelector('[data-action="move-exam-question-up"]').disabled = index === 0;
+    card.querySelector('[data-action="move-exam-question-down"]').disabled = index === cards.length - 1;
+    card.querySelector('[data-action="remove-exam-question"]').disabled = cards.length <= 1;
+  });
+  const addButton = form.querySelector('[data-action="add-exam-question"]');
+  if (addButton) addButton.disabled = cards.length >= MAX_LESSON_QUESTIONS;
+}
+
+function updateExamQuestionFields(card) {
+  const type = card.querySelector("[data-exam-type]").value;
+  const choiceEnabled = type !== "essay";
+  const essayEnabled = type !== "choice";
+  const choiceFields = card.querySelector("[data-exam-choice-fields]");
+  const essayFields = card.querySelector("[data-exam-essay-fields]");
+  choiceFields.hidden = !choiceEnabled;
+  essayFields.hidden = !essayEnabled;
+  for (const field of choiceFields.querySelectorAll("input")) field.disabled = !choiceEnabled;
+  for (const field of essayFields.querySelectorAll("textarea, input")) field.disabled = !essayEnabled;
+  const essayPrompt = card.querySelector('[data-exam-field="essay-prompt"]');
+  essayPrompt.disabled = type !== "mixed";
+  essayPrompt.required = type === "mixed";
+  card.querySelector("[data-exam-essay-prompt-label]").hidden = type !== "mixed";
+  const choicePoints = card.querySelector('[data-exam-field="choice-points"]');
+  const essayPoints = card.querySelector('[data-exam-field="essay-points"]');
+  if (choiceEnabled && Number(choicePoints.value) <= 0) choicePoints.value = essayPoints.value || "1";
+  if (essayEnabled && Number(essayPoints.value) <= 0) essayPoints.value = choicePoints.value || "1";
+  const correct = card.querySelector('[data-exam-field="correct"]');
+  if (choiceEnabled && !card.querySelector('[data-exam-field="correct"]:checked')) {
+    correct.checked = true;
+  }
+  reindexExamQuestion(card, Number(card.dataset.questionIndex || 0));
+}
+
+function updateLessonTypeFields(form) {
+  const isExam = form.querySelector("[data-lesson-type]").value === "exam";
+  const standardFields = form.querySelector("[data-lesson-standard-fields]");
+  const examFields = form.querySelector("[data-exam-builder-fields]");
+  standardFields.hidden = isExam;
+  examFields.hidden = !isExam;
+  for (const field of standardFields.querySelectorAll("input, textarea")) field.disabled = isExam;
+  for (const field of examFields.querySelectorAll("input, textarea, select")) field.disabled = !isExam;
+  if (isExam) {
+    for (const card of examFields.querySelectorAll("[data-exam-question]")) updateExamQuestionFields(card);
+    reindexExamBuilder(form);
+  }
+}
+
+function examQuestionsFromForm(data) {
+  const questions = [];
+  const answerKeys = {};
+  const questionIds = new Set();
+  let choiceCount = 0;
+  let essayCount = 0;
+  for (let index = 0; index < MAX_LESSON_QUESTIONS; index += 1) {
+    const id = String(data[`exam-id-${index}`] || "").trim();
+    if (!id) break;
+    if (questionIds.has(id)) throw new Error("يوجد رقم مكرر لأحد الأسئلة. أعد فتح نموذج الامتحان وحاول مرة أخرى.");
+    questionIds.add(id);
+    const type = String(data[`exam-type-${index}`] || "");
+    const prompt = String(data[`exam-prompt-${index}`] || "").trim();
+    if (!["choice", "essay", "mixed"].includes(type) || !prompt || prompt.length > 1000) {
+      throw new Error(`أكمل نص السؤال ${index + 1} ونوعه.`);
+    }
+    const choicePoints = type === "essay" ? 0 : Number(data[`exam-choice-points-${index}`]);
+    const essayPoints = type === "choice" ? 0 : Number(data[`exam-essay-points-${index}`]);
+    if ((type !== "essay" && (!Number.isFinite(choicePoints) || choicePoints <= 0 || choicePoints > 1000))
+      || (type !== "choice" && (!Number.isFinite(essayPoints) || essayPoints <= 0 || essayPoints > 1000))) {
+      throw new Error(`أدخل درجة صحيحة للسؤال ${index + 1}.`);
+    }
+    const options = [];
+    if (type !== "essay") {
+      for (let optionIndex = 0; optionIndex < 8; optionIndex += 1) {
+        if (!Object.prototype.hasOwnProperty.call(data, `exam-option-${index}-${optionIndex}`)) break;
+        const option = String(data[`exam-option-${index}-${optionIndex}`] || "").trim();
+        if (!option) throw new Error(`أكمل الاختيار ${optionIndex + 1} في السؤال ${index + 1}.`);
+        if (option.length > 250) throw new Error(`يجب ألا يتجاوز الاختيار ${optionIndex + 1} في السؤال ${index + 1} 250 حرفاً.`);
+        options.push(option);
+      }
+      if (options.length < 2) throw new Error(`أضف اختيارين على الأقل للسؤال ${index + 1}.`);
+      const correctOptionIndex = Number(data[`exam-correct-${index}`]);
+      if (!Number.isInteger(correctOptionIndex) || correctOptionIndex < 0 || correctOptionIndex >= options.length) {
+        throw new Error(`حدد الإجابة الصحيحة للسؤال ${index + 1}.`);
+      }
+      answerKeys[id] = { correctOptionIndex };
+      choiceCount += 1;
+    }
+    let essayPrompt = "";
+    if (type !== "choice") {
+      essayPrompt = type === "essay"
+        ? prompt
+        : String(data[`exam-essay-prompt-${index}`] || "").trim();
+      const modelAnswer = String(data[`exam-model-answer-${index}`] || "").trim();
+      if (!essayPrompt || essayPrompt.length > 1000 || !modelAnswer || modelAnswer.length > 1000) {
+        throw new Error(`أكمل المطلوب المقالي والإجابة النموذجية للسؤال ${index + 1}.`);
+      }
+      answerKeys[id] = { ...answerKeys[id], modelAnswer };
+      essayCount += 1;
+    }
+    questions.push({
+      id,
+      type,
+      prompt,
+      options,
+      essayPrompt,
+      choicePoints,
+      essayPoints,
+    });
+  }
+  if (!questions.length || questions.length > MAX_LESSON_QUESTIONS) {
+    throw new Error("أضف سؤالاً واحداً على الأقل، وبحد أقصى 100 سؤال.");
+  }
+  const attemptLimit = Number(data.examAttemptLimit);
+  if (!Number.isInteger(attemptLimit) || attemptLimit < 1 || attemptLimit > 100) {
+    throw new Error("حدد عدد محاولات من 1 إلى 100.");
+  }
+  if (!choiceCount && !essayCount) throw new Error("أضف نوع سؤال صحيحاً.");
+  if (new TextEncoder().encode(JSON.stringify({ questions, answerKeys })).length > 350000) {
+    throw new Error("حجم محتوى الامتحان كبير. اختصر الأسئلة أو الإجابات النموذجية.");
+  }
+  return { questions, answerKeys, attemptLimit };
 }
 
 function lessonEntriesFromForm(data) {
@@ -1896,7 +2307,7 @@ async function handleSubmit(event) {
   const form = event.target.closest("form[data-form]");
   if (!form) return;
   event.preventDefault();
-  if (state.busy && ["course", "chapter", "lesson", "external-platform"].includes(form.dataset.form)) return;
+  if (state.busy && ["course", "chapter", "lesson", "external-platform", "exam-attempt", "grade-essay"].includes(form.dataset.form)) return;
   const data = currentFormData(form);
   state.busy = true;
   state.error = "";
@@ -2065,6 +2476,48 @@ async function handleSubmit(event) {
         await writeChatMessage(data.text);
         state.chatText = "";
         break;
+      case "exam-attempt": {
+        const lesson = state.lessons.find((item) => item.id === form.dataset.lesson);
+        if (state.admin || !lesson || lesson.examVersion !== 1) {
+          throw new Error("الامتحان غير متاح للتسليم.");
+        }
+        const answers = lesson.questions.map((question) => ({
+          questionId: question.id,
+          optionIndex: data[`exam-choice-${question.id}`] === undefined
+            ? null
+            : Number(data[`exam-choice-${question.id}`]),
+          essayAnswer: String(data[`exam-essay-${question.id}`] || "").trim(),
+        }));
+        const result = await submitExamAttemptCall({ lessonId: lesson.id, answers });
+        const attempt = result.data?.attempt;
+        if (!attempt?.id) throw new Error("تم تسليم الامتحان، لكن تعذر تحميل النتيجة.");
+        state.examStartedLessonId = "";
+        state.examAttempt = attempt;
+        state.examProgress = {
+          lessonId: lesson.id,
+          attemptsUsed: attempt.attemptNumber,
+          attemptLimit: attempt.attemptLimit,
+          latestAttemptId: attempt.id,
+        };
+        watchExamAttempt(attempt.id);
+        notify("تم تسليم الامتحان. ظهرت النتيجة الأولية.");
+        break;
+      }
+      case "grade-essay": {
+        if (!state.admin) throw new Error("هذه الصلاحية متاحة للمشرف فقط.");
+        const attempt = state.gradingAttempts.find((item) => item.id === form.dataset.attempt);
+        if (!attempt) throw new Error("محاولة الامتحان غير موجودة.");
+        const grades = attempt.questionResults
+          .filter((question) => Number(question.essayPoints) > 0)
+          .map((question) => ({
+            questionId: question.id,
+            points: Number(data[`essay-grade-${question.id}`]),
+          }));
+        await gradeExamAttemptCall({ attemptId: attempt.id, grades });
+        state.selectedGradingAttemptId = "";
+        notify("تم حفظ تصحيح الإجابات المقالية.");
+        break;
+      }
       case "external-platform": {
         if (!state.admin) throw new Error("هذه الصلاحية متاحة للمشرف فقط.");
         const title = String(data.title || "").trim();
@@ -2193,14 +2646,16 @@ async function handleSubmit(event) {
         break;
       }
       case "lesson": {
-        const entries = lessonEntriesFromForm(data);
-        if (!entries.length) throw new Error("أضف سؤالاً وإجابة واحدة على الأقل.");
         const title = String(data.title || "").trim();
         if (!title) throw new Error("اكتب اسم الدرس أو الامتحان.");
-        if (!["lesson", "exam"].includes(String(data.type))) throw new Error("اختر نوع محتوى صحيحاً.");
+        const type = String(data.type || "");
+        if (!["lesson", "exam"].includes(type)) throw new Error("اختر نوع محتوى صحيحاً.");
         const chapter = state.chapters.find((item) => item.id === data.chapterId);
         if (!chapter) throw new Error("اختر فصلاً صحيحاً.");
         const existingLesson = state.lessons.find((item) => item.id === state.editingLessonId);
+        const exam = type === "exam" ? examQuestionsFromForm(data) : null;
+        const entries = type === "lesson" ? lessonEntriesFromForm(data) : [];
+        if (type === "lesson" && !entries.length) throw new Error("أضف سؤالاً وإجابة واحدة على الأقل.");
         const payload = {
           courseId: state.selectedCourse.id,
           chapterId: chapter.id,
@@ -2210,8 +2665,11 @@ async function handleSubmit(event) {
           chapterNumber: chapter.number,
           chapterTitle: chapter.title,
           title,
-          type: data.type,
+          type,
           entries,
+          questions: exam?.questions || [],
+          examVersion: exam ? 1 : null,
+          attemptLimit: exam?.attemptLimit || null,
           translationEnabled: data.translationEnabled === "on",
           sortOrder: existingLesson
             ? Number(existingLesson.sortOrder ?? Date.now())
@@ -2219,16 +2677,17 @@ async function handleSubmit(event) {
         };
         if (state.editingLessonId) {
           if (!existingLesson) throw new Error("تعذر العثور على المحتوى المطلوب تعديله.");
-          await saveEducationRecord("lessons", existingLesson, payload);
+          await saveEducationRecord("lessons", existingLesson, payload, exam?.answerKeys || null);
           notify("تم تحديث المحتوى بنجاح.");
         } else {
           await saveEducationRecord("lessons", null, {
             ...payload,
             createdAt: serverTimestamp(),
-          });
+          }, exam?.answerKeys || null);
           notify("تمت إضافة المحتوى بنجاح.");
         }
         state.editingLessonId = null;
+        state.editingExamKey = null;
         state.modal = "";
         break;
       }
@@ -2620,13 +3079,26 @@ async function clickAction(action, target, originalTarget) {
       }
       break;
     }
-    case "edit-lesson":
+    case "edit-lesson": {
       if (!state.admin || !target.dataset.lesson) break;
       state.editingLessonId = target.dataset.lesson;
-      state.selectedChapterId = state.lessons.find((lesson) => lesson.id === target.dataset.lesson)?.chapterId || state.selectedChapterId;
+      const lessonToEdit = state.lessons.find((lesson) => lesson.id === target.dataset.lesson);
+      if (!lessonToEdit) break;
+      state.editingExamKey = null;
+      if (lessonToEdit.type === "exam") {
+        try {
+          const keySnapshot = await getDoc(doc(db, "examAnswerKeys", lessonToEdit.id));
+          state.editingExamKey = keySnapshot.exists() ? keySnapshot.data() : null;
+        } catch (error) {
+          fail(error);
+          break;
+        }
+      }
+      state.selectedChapterId = lessonToEdit.chapterId || state.selectedChapterId;
       state.modal = "lesson";
       render();
       break;
+    }
     case "delete-lesson":
       if (!state.admin || !target.dataset.lesson) break;
       if (!window.confirm("هل تريد حذف هذا الدرس؟")) break;
@@ -2650,6 +3122,7 @@ async function clickAction(action, target, originalTarget) {
       state.editingExternalPlatformId = null;
       state.editingChapterId = null;
       state.editingLessonId = null;
+      state.editingExamKey = null;
       state.error = "";
       render();
       break;
@@ -2661,6 +3134,7 @@ async function clickAction(action, target, originalTarget) {
         state.editingExternalPlatformId = null;
         state.editingChapterId = null;
         state.editingLessonId = null;
+        state.editingExamKey = null;
         state.error = "";
         render();
       }
@@ -2707,6 +3181,7 @@ async function clickAction(action, target, originalTarget) {
       if (!state.admin || !state.selectedCourse) break;
       state.selectedChapterId = target.dataset.chapter || "";
       state.editingLessonId = null;
+      state.editingExamKey = null;
       state.modal = "lesson";
       render();
       break;
@@ -2720,10 +3195,117 @@ async function clickAction(action, target, originalTarget) {
       }
       break;
     }
+    case "add-exam-question": {
+      const form = target.closest("form");
+      const list = form?.querySelector("[data-exam-question-list]");
+      const cards = [...(list?.querySelectorAll("[data-exam-question]") || [])];
+      if (!list || cards.length >= MAX_LESSON_QUESTIONS) break;
+      const previous = cards[cards.length - 1];
+      const previousTotal = previous
+        ? Number(previous.querySelector('[data-exam-field="choice-points"]').value || 0)
+          + Number(previous.querySelector('[data-exam-field="essay-points"]').value || 0)
+        : 1;
+      list.insertAdjacentHTML("beforeend", examQuestionFields(cards.length, {
+        id: newExamQuestionId(),
+        type: "choice",
+        options: ["", ""],
+        choicePoints: previousTotal || 1,
+        essayPoints: 0,
+      }));
+      reindexExamBuilder(form);
+      updateExamQuestionFields(list.lastElementChild);
+      break;
+    }
+    case "remove-exam-question": {
+      const form = target.closest("form");
+      const list = form?.querySelector("[data-exam-question-list]");
+      const card = target.closest("[data-exam-question]");
+      if (list?.querySelectorAll("[data-exam-question]").length > 1) {
+        card.remove();
+        reindexExamBuilder(form);
+      }
+      break;
+    }
+    case "move-exam-question-up":
+    case "move-exam-question-down": {
+      const form = target.closest("form");
+      const card = target.closest("[data-exam-question]");
+      const sibling = action === "move-exam-question-up"
+        ? card.previousElementSibling
+        : card.nextElementSibling;
+      if (sibling) {
+        if (action === "move-exam-question-up") card.parentNode.insertBefore(card, sibling);
+        else card.parentNode.insertBefore(sibling, card);
+        reindexExamBuilder(form);
+      }
+      break;
+    }
+    case "add-exam-option": {
+      const card = target.closest("[data-exam-question]");
+      const form = target.closest("form");
+      const options = card?.querySelector("[data-exam-options]");
+      const optionCount = options?.querySelectorAll(".exam-option-row").length || 0;
+      if (!options || optionCount >= 8) break;
+      const questionIndex = Number(card.dataset.questionIndex || 0);
+      options.insertAdjacentHTML("beforeend", `<div class="exam-option-row"><label class="exam-correct-option"><input type="radio" data-exam-field="correct" name="exam-correct-${questionIndex}" value="${optionCount}"><span>${optionCount + 1}</span></label><input type="text" data-exam-field="option" name="exam-option-${questionIndex}-${optionCount}" maxlength="250" required placeholder="اكتب الاختيار ${optionCount + 1}"><button type="button" class="icon-button" data-action="remove-exam-option" aria-label="حذف الاختيار">×</button></div>`);
+      reindexExamBuilder(form);
+      updateExamQuestionFields(card);
+      break;
+    }
+    case "remove-exam-option": {
+      const card = target.closest("[data-exam-question]");
+      const form = target.closest("form");
+      const row = target.closest(".exam-option-row");
+      const options = card?.querySelector("[data-exam-options]");
+      if (!options || options.querySelectorAll(".exam-option-row").length <= 2) break;
+      const wasCorrect = row.querySelector('[data-exam-field="correct"]').checked;
+      row.remove();
+      if (wasCorrect) options.querySelector('[data-exam-field="correct"]').checked = true;
+      reindexExamBuilder(form);
+      updateExamQuestionFields(card);
+      break;
+    }
+    case "start-exam": {
+      const lesson = state.selectedLesson;
+      if (!lesson || state.admin || lesson.examVersion !== 1) break;
+      const used = Number(state.examProgress?.attemptsUsed || 0);
+      if (used >= Number(lesson.attemptLimit || 1)) {
+        fail(new Error("استنفدت عدد المحاولات المسموح بها."));
+        break;
+      }
+      state.examStartedLessonId = lesson.id;
+      state.examAttempt = null;
+      render();
+      break;
+    }
+    case "select-grading-exam":
+      if (!state.admin) break;
+      state.selectedGradingExamId = target.dataset.exam || "";
+      state.selectedGradingAttemptId = "";
+      render();
+      break;
+    case "select-grading-attempt":
+      if (!state.admin) break;
+      state.selectedGradingAttemptId = target.dataset.attempt || "";
+      render();
+      break;
+    case "back-grading-exams":
+      state.selectedGradingExamId = "";
+      state.selectedGradingAttemptId = "";
+      render();
+      break;
+    case "back-grading-attempts":
+      state.selectedGradingAttemptId = "";
+      render();
+      break;
     case "back-courses":
-      state.selectedCourse = null; state.selectedChapterId = ""; state.selectedLesson = null; listenLessons(null); render(); break;
+      state.selectedCourse = null; state.selectedChapterId = ""; state.selectedLesson = null; stopExamAttemptListener(); state.examProgress = null; state.examAttempt = null; state.examStartedLessonId = ""; listenLessons(null); render(); break;
     case "back-lessons":
       state.selectedLesson = null;
+      stopExamAttemptListener();
+      state.examProgress = null;
+      state.examAttempt = null;
+      state.examStartedLessonId = "";
       state.translationRequestVersion += 1;
       state.translatedLesson = null;
       render();
@@ -2775,6 +3357,11 @@ function navigateTo(nav, remember = true, clearSupportTarget = true) {
   }
   state.nav = nav;
   state.selectedLesson = null;
+  stopExamAttemptListener();
+  state.examProgress = null;
+  state.examProgressLoading = false;
+  state.examAttempt = null;
+  state.examStartedLessonId = "";
   if (state.admin && state.nav === "support" && clearSupportTarget) {
     state.supportTarget = "";
     state.chatText = "";
@@ -2792,6 +3379,23 @@ function navigateTo(nav, remember = true, clearSupportTarget = true) {
     supportReplyTimer = null;
   }
   if (state.nav === "updates") markAnnouncementsSeen();
+  if (state.nav === "grading" && state.admin) {
+    listenGradingAttempts();
+    if (!state.legacyExamsChecked) {
+      state.legacyExamsChecked = true;
+      migrateLegacyExamsCall().then(({ data }) => {
+        if (Number(data?.migratedCount) > 0) {
+          notify(`تم تجهيز ${data.migratedCount} امتحان قديم للاستخدام الآمن.`);
+        }
+      }).catch((error) => {
+        state.legacyExamsChecked = false;
+        fail(error);
+      });
+    }
+  } else {
+    unsubscribers.get("grading-attempts")?.();
+    unsubscribers.delete("grading-attempts");
+  }
   state.error = "";
   render();
 }
@@ -2799,6 +3403,10 @@ function navigateTo(nav, remember = true, clearSupportTarget = true) {
 function goBack() {
   if (state.nav === "learning" && state.selectedLesson) {
     state.selectedLesson = null;
+    stopExamAttemptListener();
+    state.examProgress = null;
+    state.examAttempt = null;
+    state.examStartedLessonId = "";
     render();
     return;
   }
@@ -2806,6 +3414,10 @@ function goBack() {
     state.selectedCourse = null;
     state.selectedChapterId = "";
     state.selectedLesson = null;
+    stopExamAttemptListener();
+    state.examProgress = null;
+    state.examAttempt = null;
+    state.examStartedLessonId = "";
     listenLessons(null);
     render();
     return;
@@ -2859,7 +3471,17 @@ async function handleClick(event) {
   const lessonButton = event.target.closest(".lesson-row[data-lesson]");
   if (lessonButton) {
     state.selectedLesson = state.lessons.find((lesson) => lesson.id === lessonButton.dataset.lesson) || null;
-    await loadLessonTranslation(state.selectedLesson);
+    stopExamAttemptListener();
+    state.examProgress = null;
+    state.examAttempt = null;
+    state.examStartedLessonId = "";
+    if (state.selectedLesson?.type === "exam") {
+      state.translatedLesson = null;
+      state.translationRequestVersion += 1;
+      if (!state.admin && state.selectedLesson.examVersion === 1) {
+        await loadStudentExamProgress(state.selectedLesson);
+      } else render();
+    } else await loadLessonTranslation(state.selectedLesson);
     return;
   }
   const copyButton = event.target.closest("[data-copy]");
@@ -2891,6 +3513,11 @@ root.addEventListener("click", handleClick);
 root.addEventListener("submit", handleSubmit);
 root.addEventListener("change", (event) => {
   const target = event.target;
+  if (target.matches("[data-lesson-type]")) {
+    updateLessonTypeFields(target.closest("form"));
+  } else if (target.matches("[data-exam-type]")) {
+    updateExamQuestionFields(target.closest("[data-exam-question]"));
+  }
   if (target.dataset.change === "support-target") {
     state.supportTarget = target.value;
     listenChat();

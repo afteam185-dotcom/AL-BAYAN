@@ -13,4 +13,5 @@ export const adminUids = [
   "J9BuDGBCXTced8WtkJsjDQUw94g2",
   "BrequkkRPuRVaLgmlN8i8tMmN7I2",
   "ePEzd3F1BNXJvwteHU2TqTYshMq2",
+  "Oc7s2lTJdoWpzYBZb15MP9wfQwu2",
 ];

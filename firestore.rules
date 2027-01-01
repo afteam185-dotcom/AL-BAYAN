@@ -10,7 +10,8 @@ service cloud.firestore {
         && request.auth.uid in [
           'J9BuDGBCXTced8WtkJsjDQUw94g2',
           'BrequkkRPuRVaLgmlN8i8tMmN7I2',
-          'ePEzd3F1BNXJvwteHU2TqTYshMq2'  
+          'ePEzd3F1BNXJvwteHU2TqTYshMq2',
+          'Oc7s2lTJdoWpzYBZb15MP9wfQwu2'
         ];
     }
     function hasActiveProfile() {
@@ -88,7 +89,8 @@ service cloud.firestore {
         && !(uid in [
           'J9BuDGBCXTced8WtkJsjDQUw94g2',
           'BrequkkRPuRVaLgmlN8i8tMmN7I2',
-          'ePEzd3F1BNXJvwteHU2TqTYshMq2'
+          'ePEzd3F1BNXJvwteHU2TqTYshMq2',
+          'Oc7s2lTJdoWpzYBZb15MP9wfQwu2'
         ])
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'isActive', 'statusUpdatedAt'
@@ -266,7 +268,8 @@ service cloud.firestore {
         && !(uid in [
           'J9BuDGBCXTced8WtkJsjDQUw94g2',
           'BrequkkRPuRVaLgmlN8i8tMmN7I2',
-          'ePEzd3F1BNXJvwteHU2TqTYshMq2'
+          'ePEzd3F1BNXJvwteHU2TqTYshMq2',
+          'Oc7s2lTJdoWpzYBZb15MP9wfQwu2'
         ])
         && request.resource.data.keys().hasAll([
           'uid', 'fullName', 'normalizedName', 'email', 'phone', 'grade', 'track',
@@ -457,6 +460,19 @@ service cloud.firestore {
     match /lessons/{lessonId} {
       allow read: if isAdmin() || matchesStudentCourse(resource.data);
       allow write: if isAdmin();
+    }
+    match /examAnswerKeys/{lessonId} {
+      allow read, write: if isAdmin();
+    }
+    match /examAttempts/{attemptId} {
+      allow get, list: if isAdmin()
+        || (hasActiveProfile() && resource.data.studentUid == request.auth.uid);
+      allow write: if false;
+    }
+    match /examProgress/{progressId} {
+      allow get: if isAdmin()
+        || (hasActiveProfile() && progressId.matches('^.+_' + request.auth.uid + '$'));
+      allow list, write: if false;
     }
     match /studentCatalog/{audienceKey}/courses/{courseId} {
       allow read: if isAdmin()
