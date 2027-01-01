@@ -71,8 +71,6 @@ const state = {
   deviceError: "",
   adminDeviceCount: 0,
   studentLoginCode: null,
-  whatsappChannelOpened: false,
-  whatsappChannelReady: false,
   authReady: false,
   busy: false,
   error: "",
@@ -97,6 +95,7 @@ const state = {
   supportPreviews: {},
   supportDraftOpen: false,
   announcements: [],
+  announcementSlideIndex: 0,
   warnings: [],
   students: [],
   deviceCounts: {},
@@ -120,9 +119,9 @@ let sharedDataSubscriptionKey = null;
 let lessonSubscriptionCourseId = null;
 let lessonSubscriptionVersion = 0;
 let announcementExpiryTimer = null;
+let announcementCarouselTimer = null;
 let chatExpiryTimer = null;
 let supportReplyTimer = null;
-let whatsappChannelTimer = null;
 const supportHistoryUpdates = new Set();
 const supportHistoryRooms = new Set();
 const supportPreviewLoads = new Set();
@@ -688,7 +687,7 @@ function learnCatalogCount() {
 
 function studentCommunityCount() {
   const studentCount = Number(state.studentCount);
-  return (Number.isFinite(studentCount) ? Math.max(0, Math.floor(studentCount)) : 0) * 689;
+  return Number.isFinite(studentCount) ? Math.max(0, Math.floor(studentCount)) : 0;
 }
 
 function clearSubscriptions() {
@@ -698,11 +697,14 @@ function clearSubscriptions() {
   lessonSubscriptionCourseId = null;
   lessonSubscriptionVersion += 1;
   window.clearTimeout(announcementExpiryTimer);
+  window.clearInterval(announcementCarouselTimer);
   window.clearTimeout(chatExpiryTimer);
   window.clearTimeout(supportReplyTimer);
   announcementExpiryTimer = null;
+  announcementCarouselTimer = null;
   chatExpiryTimer = null;
   supportReplyTimer = null;
+  state.announcementSlideIndex = 0;
 }
 
 function listen(key, reference, next, error = fail) {
@@ -847,8 +849,6 @@ function listenProfile(uid) {
         if (!unsubscribers.has("warnings")) listenWarnings(uid);
         if (!unsubscribers.has("student-login-code")) listenStudentLoginCode(uid);
       } else {
-        window.clearTimeout(whatsappChannelTimer);
-        whatsappChannelTimer = null;
         state.warnings = [];
         state.chatMessages = [];
         state.supportRooms = [];
@@ -856,8 +856,6 @@ function listenProfile(uid) {
         state.supportPreviews = {};
         state.supportDraftOpen = false;
         state.studentLoginCode = null;
-        state.whatsappChannelOpened = false;
-        state.whatsappChannelReady = false;
         state.whatsappShareDraft = null;
         unsubscribers.get("warnings")?.();
         unsubscribers.delete("warnings");
@@ -918,6 +916,7 @@ function listenAnnouncements() {
     state.announcements = snapshot.docs
         .filter((item) => state.admin || item.data().hidden !== true)
       .map((item) => ({ id: item.id, ...item.data() }));
+    state.announcementSlideIndex = 0;
     if (state.nav === "updates" && !state.admin) markAnnouncementsSeen();
     render();
   });
@@ -1381,10 +1380,6 @@ onAuthStateChanged(auth, async (user) => {
   state.profile = null;
   state.groupChatLocked = false;
   state.studentLoginCode = null;
-  window.clearTimeout(whatsappChannelTimer);
-  whatsappChannelTimer = null;
-  state.whatsappChannelOpened = false;
-  state.whatsappChannelReady = false;
   state.whatsappShareDraft = null;
   state.device = null;
   state.deviceError = "";
@@ -1504,7 +1499,6 @@ function sidebar() {
   const items = [
     ["home", "الرئيسية", "⌂"],
     ["learning", "التعلّم", "▤"],
-    ["platforms", "منصاتك", "↗"],
     ["chat", "شات الطلاب", "◌"],
     ["support", state.admin ? "محادثات الطلاب" : "تواصل مع المشرف", "?"],
     ["updates", "إعلانات المشرف", "▧"],
@@ -1540,6 +1534,7 @@ function shell(content) {
 }
 
 function render() {
+  syncAnnouncementCarousel();
   if (!state.authReady) {
     root.innerHTML = `<div class="center-screen"><div class="loading-mark"><img src="./logo.jpeg?v=21" alt=""><span class="spinner"></span></div></div>`;
   } else if (!state.user) {
@@ -1582,14 +1577,45 @@ function emptyState(icon, title, body, action = "") {
   return `<div class="empty-state"><span class="empty-icon">${icon}</span><h3>${h(title)}</h3><p>${h(body)}</p>${action}</div>`;
 }
 
-function progressBlock() {
-  const shares = Math.min(Number(state.profile?.whatsappShareCount || 0), 10);
-  return `<div class="referral-progress"><div class="progress-label"><span>أرقام واتساب المختلفة</span><b>${shares} <small>/ 10</small></b></div><div class="progress-track"><span style="width:${shares * 10}%"></span></div></div>`;
+function latestDashboardAnnouncements() {
+  return state.announcements.filter((announcement) => announcement.hidden !== true).slice(0, 5);
+}
+
+function syncAnnouncementCarousel() {
+  const announcements = latestDashboardAnnouncements();
+  const shouldRotate = state.user
+    && (state.admin || state.profile?.isActive)
+    && state.nav === "home"
+    && announcements.length > 1;
+
+  if (!shouldRotate) {
+    window.clearInterval(announcementCarouselTimer);
+    announcementCarouselTimer = null;
+    return;
+  }
+  if (announcementCarouselTimer) return;
+
+  announcementCarouselTimer = window.setInterval(() => {
+    const currentAnnouncements = latestDashboardAnnouncements();
+    if (state.nav !== "home" || currentAnnouncements.length < 2
+      || (!state.admin && !state.profile?.isActive)) {
+      window.clearInterval(announcementCarouselTimer);
+      announcementCarouselTimer = null;
+      return;
+    }
+    state.announcementSlideIndex = (state.announcementSlideIndex + 1) % currentAnnouncements.length;
+    render();
+  }, 10000);
 }
 
 function dashboardView() {
   const firstName = displayName().split(" ")[0];
   const preview = state.courses.slice(0, 2);
+  const announcements = latestDashboardAnnouncements();
+  const announcementIndex = announcements.length
+    ? state.announcementSlideIndex % announcements.length
+    : 0;
+  const currentAnnouncement = announcements[announcementIndex];
   const courseCountValue = state.admin ? (state.courses.length || 0) : learnCatalogCount();
   const studentCrowdValue = studentCommunityCount();
   const studentCrowdDisplay = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(studentCrowdValue);
@@ -1598,12 +1624,12 @@ function dashboardView() {
     <p>${state.admin ? "أدر المحتوى وتابع الطلاب من مكان واحد." : "اختار درس النهاردة وخلي هدفك أقرب."}</p>
     ${state.admin ? "" : `<button class="button button-light" data-nav="learning">ابدأ التعلّم ←</button>`}</div>
     <div class="welcome-art" aria-hidden="true"><div class="art-ring ring-a"></div><div class="art-ring ring-b"></div><div class="art-book">▤</div><div class="art-star star-a">✦</div><div class="art-star star-b">✧</div><div class="art-dot"></div></div><div class="banner-grain"></div></div>
-    <div class="stat-grid">${statCard("▤", "المنصات المتاحة", String(courseCountValue).padStart(2, "0"), state.admin ? "في مكتبة المحتوى" : "متاحة للطلاب", "cyan")}${statCard("▧", "إعلانات جديدة", String(state.announcements.length).padStart(2, "0"), "من فريق الإشراف", "purple")}${statCard("◌", state.admin ? "أجهزة المشرف النشطة" : "طلاب مجتمعنا", state.admin ? String(state.adminDeviceCount) : studentCrowdDisplay, state.admin ? "بلا حد أقصى" : "في AL BAYAN", "blue")}</div>
+    <div class="stat-grid">${statCard("▤", "الامتحانات المتاحة", String(courseCountValue).padStart(2, "0"), state.admin ? "في مكتبة المحتوى" : "متاحة للطلاب", "cyan")}${statCard("▧", "الامتحانات المكتملة", String(state.announcements.length).padStart(2, "0"), "من فريق الإشراف", "purple")}${statCard("◌", state.admin ? "أجهزة المشرف النشطة" : "طلاب مجتمعنا", state.admin ? String(state.adminDeviceCount) : studentCrowdDisplay, state.admin ? "بلا حد أقصى" : "في AL BAYAN", "blue")}</div>
     ${state.admin ? "" : `${state.warnings.length ? `<section class="panel warning-panel"><div class="panel-heading"><div><span class="eyebrow">تنبيه من الإشراف</span><h2>ملاحظات على حسابك</h2></div></div>${state.warnings.map((warning) => `<article class="warning-row"><b>${h(warning.body)}</b><small>${h(timestampText(warning.createdAt, true))}</small></article>`).join("")}</section>` : ""}
     <div class="dashboard-columns"><section class="panel learning-panel"><div class="panel-heading"><div><span class="eyebrow">مساحة التعلّم</span><h2>منصاتك الدراسية</h2></div><button class="text-button" data-nav="learning">عرض الكل ←</button></div>
     ${preview.length ? `<div class="course-mini-grid">${preview.map(courseCard).join("")}</div>` : emptyState("▤", "لسه مفيش منصات", "سيظهر محتوى صفك هنا بمجرد إضافته من المشرف.")}</section>
-    <section class="panel referral-panel"><div class="referral-top"><div class="referral-icon">♧</div><span class="pill">شارك عبر واتساب</span></div><h2>ساعد أصحابك يعرفوا المنصة</h2><p>أضف 10 أرقام مختلفة. مش مطلوب من أصحابك يسجلوا أو يعملوا حساب.</p>${progressBlock()}<button class="button button-outline button-wide" data-action="share" ${remainingReferrals() ? "" : "disabled"}>${remainingReferrals() ? "أضف رقم صديق" : "اكتمل المطلوب ✓"}</button><small class="referral-hint">يُحتسب كل رقم صحيح مرة واحدة لحسابك. إرسال الرسالة على واتساب متاح لكنه غير مطلوب.</small></section></div>`}
-    ${state.announcements.length ? `<section class="panel announcement-preview"><div class="panel-heading"><div><span class="eyebrow">آخر التحديثات</span><h2>رسائل المشرف</h2></div><span class="pill">${state.announcements.length} جديد</span></div><div class="announcement-list">${state.announcements.slice(0, 2).map((announcement) => `<article class="announcement-row"><span class="announcement-symbol">▧</span><div><b>${h(announcement.title)}</b><p>${h(announcement.body)}</p></div><span class="read-check">✓✓</span></article>`).join("")}</div></section>` : ""}
+    <section class="panel announcement-carousel"><div class="panel-heading"><div><span class="eyebrow">من فريق AL BAYAN</span><h2>إعلانات المشرف</h2></div>${announcements.length ? `<span class="pill">${announcementIndex + 1} من ${announcements.length}</span>` : ""}</div>
+      ${currentAnnouncement ? `<article class="dashboard-announcement" aria-live="polite" aria-atomic="true"><span class="announcement-symbol" aria-hidden="true">▧</span><div class="dashboard-announcement-copy"><h3>${h(currentAnnouncement.title)}</h3><p>${h(currentAnnouncement.body)}</p><small>${h(timestampText(currentAnnouncement.createdAt))}</small></div></article><div class="announcement-dots" aria-hidden="true">${announcements.map((_, index) => `<span class="${index === announcementIndex ? "active" : ""}"></span>`).join("")}</div>` : emptyState("▧", "لا توجد إعلانات حالياً", "ستظهر هنا أحدث إعلانات المشرف.")}</section></div>`}
     ${state.installPrompt ? `<div class="install-banner"><span>▣</span><div><b>خلّي AL BAYAN أقرب ليك</b><span>ثبّت المنصة على جهازك وافتحها بسهولة.</span></div><button class="button button-light" data-action="install">تثبيت ←</button></div>` : ""}${state.installed ? `<div class="installed-note">✓ تم تثبيت AL BAYAN على جهازك.</div>` : ""}
   </div>`;
 }
@@ -1775,17 +1801,6 @@ function maybeShowShareReturnConfirmation() {
 }
 
 function modalView() {
-  if (!state.admin && state.profile?.isActive && !state.profile.whatsappChannelJoined) {
-    return `<div class="modal-backdrop"><section class="modal-card channel-modal" role="dialog" aria-modal="true" aria-labelledby="channel-modal-title">
-      <div class="channel-icon" aria-hidden="true">◉</div>
-      <span class="eyebrow">خليك قريب من AL BAYAN</span>
-      <h2 id="channel-modal-title">اشترك في قناة واتساب</h2>
-      <p class="muted">${state.whatsappChannelReady ? "بعد الاشتراك في القناة، اضغط للتأكيد والمتابعة." : state.whatsappChannelOpened ? "انتظر 10 ثوانٍ بعد فتح القناة؛ بعدها سيظهر زر التأكيد." : "اضغط الزر لفتح قناة AL BAYAN على واتساب."}</p>
-      ${state.error ? `<div class="inline-error" role="alert">${h(state.error)}</div>` : ""}
-      <button class="button button-primary button-wide" data-action="confirm-channel-subscription" ${state.busy || (state.whatsappChannelOpened && !state.whatsappChannelReady) ? "disabled" : ""}>${state.busy ? "جارٍ حفظ التأكيد..." : state.whatsappChannelReady ? "اشتركت، متابعة ←" : "افتح قناة واتساب ←"}</button>
-      <small class="channel-note">بعد التأكيد لن تظهر لك هذه الخطوة مرة أخرى.</small>
-    </section></div>`;
-  }
   if (!state.modal) return "";
   if (state.modal === "code-login") {
     return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>تسجيل الدخول بالكود</h2><button class="icon-button" data-action="close-modal">×</button></div><p class="muted">أدخل كود الدخول الرقمي المكوّن من 8 أرقام.</p><form class="form-grid" data-form="code-login"><label>كود الطالب<input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9٠-٩۰-۹]{8}" maxlength="8" minlength="8" required dir="ltr" placeholder="••••••••"></label>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ التحقق..." : "دخول آمن ←"}</button></form></section></div>`;
@@ -2478,47 +2493,6 @@ async function clickAction(action, target, originalTarget) {
       break;
     case "enable-code-login":
       await enableStudentCodeLogin();
-      break;
-    case "confirm-channel-subscription":
-      if (state.busy || state.admin || !state.user || !state.profile?.isActive || state.profile.whatsappChannelJoined) break;
-      if (!state.whatsappChannelOpened) {
-        const channelWindow = window.open("https://whatsapp.com/channel/0029VbE2SzLJkK776ZAkwG23", "_blank");
-        if (!channelWindow) {
-          state.error = "تعذر فتح قناة واتساب. اسمح بالنوافذ المنبثقة ثم حاول مرة أخرى.";
-          render();
-          break;
-        }
-        channelWindow.opener = null;
-        state.whatsappChannelOpened = true;
-        state.whatsappChannelReady = false;
-        const uid = state.user.uid;
-        whatsappChannelTimer = window.setTimeout(() => {
-          whatsappChannelTimer = null;
-          if (state.user?.uid !== uid || !state.whatsappChannelOpened || state.profile?.whatsappChannelJoined) return;
-          state.whatsappChannelReady = true;
-          render();
-        }, 10000);
-        state.error = "";
-        render();
-        break;
-      }
-      if (!state.whatsappChannelReady) break;
-      state.busy = true;
-      state.error = "";
-      render();
-      try {
-        await updateDoc(doc(db, "profiles", state.user.uid), { whatsappChannelJoined: true });
-        state.profile = { ...state.profile, whatsappChannelJoined: true };
-        state.whatsappChannelOpened = false;
-        state.whatsappChannelReady = false;
-        notify("تم حفظ تأكيد الاشتراك. أهلاً بك في AL BAYAN!");
-      } catch (error) {
-        console.error("WhatsApp channel subscription confirmation failed.", error);
-        state.error = messageFromError(error);
-      } finally {
-        state.busy = false;
-        render();
-      }
       break;
     case "toggle-announcement": {
       if (!state.admin || !target.dataset.announcement) break;
