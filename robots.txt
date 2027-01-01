@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://afteam185-dotcom.github.io/AL-BAYAN/sitemap.xml

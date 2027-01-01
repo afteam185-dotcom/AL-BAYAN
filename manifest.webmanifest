@@ -1,0 +1,19 @@
+{
+  "name": "AL BAYAN",
+  "short_name": "AL BAYAN",
+  "description": "منصتك الذكية للتعلم والمراجعة",
+  "lang": "ar",
+  "dir": "rtl",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#101723",
+  "theme_color": "#101723",
+  "icons": [
+    {
+      "src": "./logo.jpeg?v=21",
+      "sizes": "1024x1024",
+      "type": "image/jpeg",
+      "purpose": "any maskable"
+    }
+  ]
+}
