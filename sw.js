@@ -1,4 +1,4 @@
-const CACHE_NAME = "al-bayan-shell-v21";
+const CACHE_NAME = "al-bayan-shell-v23";
 const APP_ROOT = new URL("./", self.location.href);
 const APP_SHELL = [APP_ROOT.href];
 

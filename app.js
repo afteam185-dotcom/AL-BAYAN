@@ -1436,7 +1436,7 @@ onAuthStateChanged(auth, async (user) => {
 });
 
 function brand() {
-  return `<div class="brand"><img src="./logo.jpeg?v=21" alt="شعار AL BAYAN"><span><b>AL BAYAN</b><small>LEARN • GROW • WIN</small></span></div>`;
+  return `<div class="brand"><img src="./logo.jpeg?v=21" alt="شعار AL BAYAN"><span><b>AL BAYAN</b><small>منصة الأستاذ مؤمن مصطفى</small></span></div>`;
 }
 
 function loginView() {
@@ -1480,7 +1480,7 @@ function registrationView() {
     <form class="form-grid" data-form="register">
       <label>الاسم الثلاثي أو الرباعي<input name="fullName" minlength="8" required placeholder="مثال: أحمد محمد علي حسن"></label>
       <label>رقم الهاتف<input name="phone" type="tel" dir="ltr" required placeholder="+20 10 0000 0000"></label>
-      <div class="form-row"><label>الصف الدراسي<select name="grade">${gradeOptions()}</select></label><label>المسار<select name="track">${trackOptions()}</select></label></div>
+      <label>الصف الدراسي<select name="grade">${gradeOptions()}</select></label>
       ${state.referralCode ? `<div class="referral-tag">✓ دعوة صديق مضافة تلقائياً</div>` : ""}
       <button class="button button-primary button-wide" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ إنشاء الحساب..." : "إنشاء حسابي ←"}</button>
     </form>
@@ -1906,7 +1906,7 @@ async function handleSubmit(event) {
         const normalizedName = fullName.toLowerCase();
         const phone = latinDigits(data.phone).replace(/[^\d+]/g, "");
         const grade = String(data.grade || "");
-        const track = String(data.track || "");
+        const track = String(data.track || tracks[0]);
         if (fullName.split(" ").length < 3 || fullName.length < 8 || fullName.includes("/")) {
           throw new Error("اكتب اسمك الثلاثي على الأقل.");
         }
