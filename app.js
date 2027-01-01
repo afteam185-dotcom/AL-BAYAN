@@ -5,9 +5,12 @@ import {
   GoogleAuthProvider,
   connectAuthEmulator,
   getAuth,
+  isSignInWithEmailLink,
   linkWithCredential,
   onAuthStateChanged,
   reauthenticateWithCredential,
+  sendSignInLinkToEmail,
+  signInWithEmailLink,
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
@@ -57,6 +60,7 @@ const functions = getFunctions(app);
 const submitExamAttemptCall = httpsCallable(functions, "submitExamAttempt");
 const gradeExamAttemptCall = httpsCallable(functions, "gradeExamAttempt");
 const migrateLegacyExamsCall = httpsCallable(functions, "migrateLegacyExams");
+const getParentExamDashboardCall = httpsCallable(functions, "getParentExamDashboard");
 if (useEmulators) {
   connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
   connectFirestoreEmulator(db, "127.0.0.1", 8080);
@@ -81,6 +85,12 @@ const state = {
   busy: false,
   error: "",
   notice: "",
+  emailLinkSent: false,
+  emailLinkEmail: "",
+  emailLinkCredential: null,
+  emailLinkConflict: false,
+  loginFaqOpen: false,
+  parentDashboard: null,
   nav: "home",
   navHistory: [],
   courses: [],
@@ -120,7 +130,7 @@ const state = {
   whatsappShareDraft: null,
   installPrompt: null,
   installed: false,
-  modal: "",
+  modal: isSignInWithEmailLink(auth, location.href) ? "email-link-complete" : "",
   editingCourseId: null,
   editingExternalPlatformId: null,
   editingChapterId: null,
@@ -227,17 +237,20 @@ async function linkNumericLoginCode(user, code) {
   return result.user;
 }
 
-async function saveNumericLoginCode(uid, code, previousCode = null) {
+async function saveNumericLoginCode(uid, code) {
   if (!/^\d{8}$/.test(code)) throw new Error("كود الدخول يجب أن يتكون من 8 أرقام.");
+  const user = auth.currentUser;
+  if (!user || user.uid !== uid || linkedLoginCode(user) !== code) {
+    throw new Error("تعذر حفظ الكود لأن كود الدخول لا يطابق الحساب الحالي.");
+  }
   const codeRef = doc(db, "profiles", uid, "privateAuth", "login");
   const existing = await getDoc(codeRef);
-  if (existing.exists() && existing.data().loginCode === code) return;
-  if (existing.exists() && existing.data().loginCode !== previousCode) {
-    throw new Error("يوجد كود دخول مختلف محفوظ لهذا الحساب.");
-  }
   const batch = writeBatch(db);
-  if (existing.exists()) batch.update(codeRef, { loginCode: code });
-  else batch.set(codeRef, { loginCode: code, createdAt: serverTimestamp() });
+  if (existing.exists()) {
+    if (existing.data().loginCode !== code) batch.update(codeRef, { loginCode: code });
+  } else {
+    batch.set(codeRef, { loginCode: code, createdAt: serverTimestamp() });
+  }
   batch.set(doc(db, "loginCodes", code), {
     uid,
     createdAt: serverTimestamp(),
@@ -958,12 +971,13 @@ function listenWarnings(uid) {
 
 function listenStudentLoginCode(uid) {
   listen("student-login-code", doc(db, "profiles", uid, "privateAuth", "login"), (snapshot) => {
+    if (state.user?.uid !== uid) return;
     const storedCode = snapshot.exists() ? snapshot.data().loginCode : null;
     const authCode = linkedLoginCode(state.user);
     state.studentLoginCode = authCode || storedCode;
     render();
     if (/^\d{8}$/.test(authCode || "") && storedCode !== authCode) {
-      saveNumericLoginCode(uid, authCode, storedCode).catch(fail);
+      saveNumericLoginCode(uid, authCode).catch(fail);
     }
   });
 }
@@ -1479,14 +1493,8 @@ onAuthStateChanged(auth, async (user) => {
   state.authReady = false;
   render();
   try {
-    const token = await user.getIdTokenResult();
     const isAdminAccount = adminUids.includes(user.uid);
-    if (isAdminAccount && token.signInProvider !== "google.com") {
-      await signOut(auth);
-      state.error = "انتهت جلسة المشرف القديمة. سجّل الدخول مجدداً من زر Google.";
-      return;
-    }
-    state.admin = isAdminAccount && token.signInProvider === "google.com";
+    state.admin = isAdminAccount;
     if (!state.admin) {
       const profile = await getDoc(doc(db, "profiles", user.uid));
       if (profile.exists()) startStudentSession(user, profile.data());
@@ -1526,27 +1534,72 @@ function loginView() {
       </section>
       <section class="login-card">
         <div class="login-icon">⌂</div><span class="eyebrow">أهلاً بك في مجتمعنا</span>
-        <h2>ابدأ رحلتك</h2><p>سجّل دخولك بحساب Google للوصول إلى منصتك التعليمية.</p>
-        ${state.error && state.modal !== "code-login" ? `<div class="inline-error">${h(state.error)}</div>` : ""}
+        <h2>ابدأ رحلتك</h2><p>سجّل دخولك بحساب Google أو ببريدك الإلكتروني للوصول إلى منصتك التعليمية.</p>
+        ${state.error && !["code-login", "parent-code-login"].includes(state.modal) ? `<div class="inline-error">${h(state.error)}</div>` : ""}
+        ${state.emailLinkConflict ? `<p class="email-link-notice" role="status">هذا البريد مرتبط بحساب Google. سجّل الدخول بذلك الحساب مرة واحدة لربط البريد وتأكيده.</p>` : `<form class="form-grid login-email-form" data-form="email-link-send">
+          <label>البريد الإلكتروني<input name="email" type="email" dir="ltr" autocomplete="email" required value="${h(state.emailLinkEmail)}" placeholder="name@example.com"></label>
+          ${state.emailLinkSent ? `<p class="email-link-notice" role="status">أرسلنا رابط دخول إلى ${h(state.emailLinkEmail)}. افتح الرسالة ثم أدخل البريد نفسه لتأكيد الدخول.</p>` : ""}
+          <button class="button button-primary button-wide" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ إرسال الرابط..." : "إرسال رابط دخول آمن"}</button>
+        </form>`}
+        <div class="login-separator"><span>${state.emailLinkConflict ? "لربط البريد بالحساب" : "أو سجّل الدخول باستخدام"}</span></div>
         <button class="google-button" data-action="google-login" ${state.busy ? "disabled" : ""}>
-          <span class="google-g">G</span><span>${state.busy ? "جارٍ تسجيل الدخول..." : "المتابعة باستخدام Google"}</span><span>←</span>
+          <span class="google-g">G</span><span>${state.busy ? "جارٍ تسجيل الدخول..." : state.emailLinkConflict ? "المتابعة باستخدام Google لربط البريد" : "المتابعة باستخدام Google"}</span><span>←</span>
         </button>
         <button class="button button-outline button-wide" data-action="code-login">دخول الطالب بالكود الرقمي</button>
+        <button class="button button-outline button-wide login-parent-button" data-action="parent-code-login">دخول ولي الأمر بالكود الرقمي</button>
         <div class="login-separator"><span>تسجيل آمن وسريع</span></div>
         <div class="login-note"><span>♢</span><span>بيانات حسابك محمية ولا نشاركها مع الآخرين.</span></div>
         <div class="login-footer">بالمتابعة، أنت توافق على استخدام المنصة بشكل مسؤول.</div>
       </section>
     </div>
     <section class="login-faq" aria-labelledby="login-faq-title">
-      <h2 id="login-faq-title">أسئلة شائعة عن منصة البيان التعليمية</h2>
-      <div class="login-faq-grid">
+      <h2 id="login-faq-title"><button type="button" class="login-faq-toggle" data-action="toggle-login-faq" aria-expanded="${state.loginFaqOpen}" aria-controls="login-faq-content"><span>أسئلة شائعة عن منصة البيان التعليمية</span><span class="login-faq-chevron" aria-hidden="true">⌄</span></button></h2>
+      <div class="login-faq-grid" id="login-faq-content" ${state.loginFaqOpen ? "" : "hidden"}>
         <article><h3>من هو مدرس اللغة العربية على منصة البيان؟</h3><p>يقدّم الأستاذ مؤمن مصطفى (Moamen Mostafa) محتوى تعليمياً مبسطاً في اللغة العربية لطلاب المرحلة الثانوية.</p></article>
         <article><h3>ما فروع اللغة العربية التي تشملها الدروس؟</h3><p>يعرض المحتوى المتاح دروساً وتدريبات في النحو والبلاغة والأدب والنصوص والقراءة والتعبير، إلى جانب حل أسئلة مرتبطة بالدروس.</p></article>
         <article><h3>هل توجد امتحانات إلكترونية للغة العربية؟</h3><p>نعم، تتوفر اختبارات تفاعلية لطلاب الثانوية العامة بأسئلة اختيارية ومقالية؛ تظهر نتيجة الاختيار بعد التسليم، ويصحح المشرف الإجابات المقالية.</p></article>
-        <article><h3>كيف أسجل الدخول إلى منصة البيان؟</h3><p>استخدم زر المتابعة بحساب Google أو دخول الطالب بالكود الرقمي. الحساب الجديد يكمل بياناته الدراسية بعد تسجيل الدخول.</p></article>
+        <article><h3>كيف أسجل الدخول إلى منصة البيان؟</h3><p>استخدم Google أو أدخل بريدك لتصلك رسالة برابط دخول آمن، أو استخدم كود الطالب الرقمي. الحساب الجديد يكمل بياناته الدراسية بعد تسجيل الدخول.</p></article>
       </div>
     </section>
   </div>`;
+}
+
+function parentDashboardView() {
+  const dashboard = state.parentDashboard;
+  const exams = Array.isArray(dashboard.exams) ? dashboard.exams : [];
+  const totalExams = Number(dashboard.totalExams) || 0;
+  const attemptedExams = Number(dashboard.attemptedExams) || 0;
+  const progressPercent = totalExams > 0
+    ? Math.min(100, Math.max(0, Math.round((attemptedExams / totalExams) * 100)))
+    : 0;
+  const averagePercentage = typeof dashboard.averagePercentage === "number"
+    ? `${dashboard.averagePercentage}%`
+    : "—";
+  const notStartedExams = exams.filter((exam) => exam.status === "not_started");
+  const attempted = exams.filter((exam) => exam.status !== "not_started");
+  return `<div class="parent-dashboard-screen"><section class="parent-dashboard-card">
+    <header class="parent-dashboard-header">${brand()}<button class="button button-outline" data-action="parent-dashboard-logout">خروج ولي الأمر</button></header>
+    <div class="parent-dashboard-heading"><span class="eyebrow">بوابة ولي الأمر</span><h1>متابعة ${h(dashboard.studentName || "الطالب")}</h1><p>${h(dashboard.grade || "")}${dashboard.track ? ` · ${h(dashboard.track)}` : ""}</p></div>
+    <div class="parent-summary-grid">
+      <article class="parent-summary-card"><span class="parent-summary-arrow">↗</span><small>تقدّم الامتحانات</small><b>${attemptedExams} من ${totalExams}</b><div class="parent-progress-track" role="progressbar" aria-label="نسبة الامتحانات التي أداها الطالب" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${progressPercent}"><span style="width:${progressPercent}%"></span></div><p>${progressPercent}% من الامتحانات المتاحة</p></article>
+      <article class="parent-summary-card"><span class="parent-summary-arrow">↘</span><small>متوسط درجات الامتحانات المصححة</small><b>${averagePercentage}</b><p>لا يشمل الامتحانات التي ما زالت إجاباتها المقالية قيد التصحيح.</p></article>
+    </div>
+    <section class="parent-exam-section"><h2>امتحانات لم يؤدّها (${notStartedExams.length})</h2>
+      ${notStartedExams.length ? `<div class="parent-exam-list">${notStartedExams.map((exam) => `<article class="parent-exam-row"><div><b>${h(exam.title)}</b><small>${h(exam.courseTitle || "")}</small></div><span class="parent-exam-status not-started">لم يؤدّه</span></article>`).join("")}</div>` : `<p class="parent-empty">أدى الطالب كل الامتحانات المتاحة حالياً.</p>`}
+    </section>
+    <section class="parent-exam-section"><h2>الامتحانات والدرجات (${attempted.length})</h2>
+      ${attempted.length ? `<div class="parent-exam-list">${attempted.map((exam) => {
+        const graded = exam.status === "graded";
+        const percentage = typeof exam.percentage === "number" ? Math.min(100, Math.max(0, exam.percentage)) : null;
+        const statusText = graded ? "تم التصحيح" : "بانتظار تصحيح المقالي";
+        const scoreText = typeof exam.score === "number" && typeof exam.maxScore === "number"
+          ? `${graded ? "" : "الاختيار: "}${exam.score} من ${exam.maxScore}`
+          : "الدرجة قيد الانتظار";
+        const percentageText = percentage === null ? "—" : `${percentage}%${graded ? "" : " مؤقتة"}`;
+        return `<article class="parent-exam-row"><div class="parent-exam-copy"><b>${h(exam.title)}</b><small>${h(exam.courseTitle || "")} · ${Number(exam.attemptsUsed) || 0} محاولة</small>${percentage === null ? "" : `<div class="parent-grade-track"><span class="${graded ? "" : "provisional"}" style="width:${percentage}%"></span></div>`}</div><div class="parent-exam-result"><span class="parent-exam-status ${graded ? "graded" : "pending"}">${statusText}</span><b>${scoreText}</b><strong>${percentageText}</strong></div></article>`;
+      }).join("")}</div>` : `<p class="parent-empty">لم يؤدّ الطالب أي امتحان بعد.</p>`}
+    </section>
+  </section></div>`;
 }
 
 function registrationView() {
@@ -1621,7 +1674,7 @@ function render() {
   if (!state.authReady) {
     root.innerHTML = `<div class="center-screen"><div class="loading-mark"><img src="./logo.jpeg?v=21" alt=""><span class="spinner"></span></div></div>`;
   } else if (!state.user) {
-    root.innerHTML = `${loginView()}${modalView()}`;
+    root.innerHTML = state.parentDashboard ? parentDashboardView() : `${loginView()}${modalView()}`;
   } else if (state.deviceError) {
     root.innerHTML = accessView("تعذر تفعيل هذا الجهاز", state.deviceError);
   } else if (state.device?.status === "pending") {
@@ -1993,6 +2046,12 @@ function maybeShowShareReturnConfirmation() {
 
 function modalView() {
   if (!state.modal) return "";
+  if (state.modal === "parent-code-login") {
+    return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>دخول ولي الأمر بالكود الرقمي</h2><button class="icon-button" data-action="close-modal" ${state.busy ? "disabled" : ""}>×</button></div><p class="muted">أدخل كود الطالب نفسه لمتابعة امتحاناته ودرجاته.</p><form class="form-grid" data-form="parent-code-login"><label>كود الطالب<input name="loginCode" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9٠-٩۰-۹]{8}|[0-9٠-٩۰-۹]{14}" maxlength="14" required dir="ltr" placeholder="••••••••"></label>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ تحميل بيانات الطالب..." : "عرض تقدّم الطالب ←"}</button></form></section></div>`;
+  }
+  if (state.modal === "email-link-complete") {
+    return `<div class="modal-backdrop"><section class="modal-card email-link-modal"><button type="button" class="icon-button email-link-close" data-action="close-email-link-modal" aria-label="إغلاق نافذة تأكيد تسجيل الدخول" title="إغلاق">×</button><div class="modal-heading"><h2>تأكيد تسجيل الدخول بالبريد</h2></div><p class="muted">أدخل البريد الإلكتروني نفسه الذي استلم رابط الدخول عليه.</p><form class="form-grid" data-form="email-link-complete"><label>البريد الإلكتروني<input name="email" type="email" dir="ltr" autocomplete="email" required placeholder="name@example.com"></label>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ تأكيد الدخول..." : "تأكيد الدخول الآمن ←"}</button></form></section></div>`;
+  }
   if (state.modal === "code-login") {
     return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>تسجيل الدخول بالكود</h2><button class="icon-button" data-action="close-modal">×</button></div><p class="muted">أدخل كود الدخول الرقمي المكوّن من 8 أرقام.</p><form class="form-grid" data-form="code-login"><label>كود الطالب<input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9٠-٩۰-۹]{8}" maxlength="8" minlength="8" required dir="ltr" placeholder="••••••••"></label>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ التحقق..." : "دخول آمن ←"}</button></form></section></div>`;
   }
@@ -2307,13 +2366,76 @@ async function handleSubmit(event) {
   const form = event.target.closest("form[data-form]");
   if (!form) return;
   event.preventDefault();
-  if (state.busy && ["course", "chapter", "lesson", "external-platform", "exam-attempt", "grade-essay"].includes(form.dataset.form)) return;
+  if (state.busy && ["email-link-send", "email-link-complete", "parent-code-login", "course", "chapter", "lesson", "external-platform", "exam-attempt", "grade-essay"].includes(form.dataset.form)) return;
   const data = currentFormData(form);
   state.busy = true;
   state.error = "";
   render();
   try {
     switch (form.dataset.form) {
+      case "email-link-send": {
+        const email = String(data.email || "").trim();
+        if (!email) throw new Error("أدخل بريدك الإلكتروني.");
+        const continueUrl = new URL(location.href);
+        for (const key of ["apiKey", "mode", "oobCode", "continueUrl", "lang", "tenantId"]) {
+          continueUrl.searchParams.delete(key);
+        }
+        await sendSignInLinkToEmail(auth, email, {
+          url: continueUrl.toString(),
+          handleCodeInApp: true,
+        });
+        state.emailLinkEmail = email;
+        state.emailLinkSent = true;
+        break;
+      }
+      case "email-link-complete": {
+        const email = String(data.email || "").trim();
+        if (!email) throw new Error("أدخل البريد الإلكتروني الذي استلم رابط الدخول.");
+        const emailCredential = EmailAuthProvider.credentialWithLink(email, location.href);
+        try {
+          if (auth.currentUser?.email?.toLowerCase() === email.toLowerCase()) {
+            await linkWithCredential(auth.currentUser, emailCredential);
+          } else {
+            await signInWithEmailLink(auth, email, location.href);
+          }
+          state.emailLinkCredential = null;
+          state.emailLinkConflict = false;
+          state.modal = "";
+          clearEmailLinkUrl();
+        } catch (error) {
+          if (error.code === "auth/provider-already-linked") {
+            await signInWithEmailLink(auth, email, location.href);
+            state.emailLinkCredential = null;
+            state.emailLinkConflict = false;
+            state.modal = "";
+            clearEmailLinkUrl();
+          } else if (["auth/account-exists-with-different-credential", "auth/email-already-in-use", "auth/credential-already-in-use"].includes(error.code)) {
+            state.emailLinkCredential = emailCredential;
+            state.emailLinkEmail = email;
+            state.emailLinkConflict = true;
+            state.modal = "";
+            state.error = "";
+          } else {
+            throw error;
+          }
+        }
+        break;
+      }
+      case "parent-code-login": {
+        const loginCode = latinDigits(data.loginCode).trim();
+        if (!/^(?:\d{8}|\d{14})$/.test(loginCode)) {
+          throw new Error("أدخل كود الطالب المكوّن من 8 أو 14 رقماً.");
+        }
+        const result = await getParentExamDashboardCall({ loginCode });
+        if (state.modal !== "parent-code-login") break;
+        if (!result.data || typeof result.data !== "object" || !Array.isArray(result.data.exams)) {
+          throw new Error("تعذر تحميل بيانات متابعة الطالب.");
+        }
+        state.parentDashboard = result.data;
+        state.modal = "";
+        state.error = "";
+        break;
+      }
       case "code-login": {
         const code = latinDigits(data.code).trim();
         if (!/^\d{8}$/.test(code)) throw new Error("أدخل كود الدخول المكوّن من 8 أرقام.");
@@ -2732,6 +2854,9 @@ async function handleSubmit(event) {
     state.error = form.dataset.form === "code-login"
       && ["auth/invalid-credential", "auth/user-not-found", "auth/wrong-password", "auth/invalid-email"].includes(error?.code)
       ? "كود الدخول غير صحيح أو لم يتم تفعيله لهذا الحساب."
+      : form.dataset.form === "parent-code-login"
+        && ["functions/unauthenticated", "functions/invalid-argument"].includes(error?.code)
+        ? "كود الطالب غير صحيح أو الحساب غير متاح."
       : form.dataset.form === "register" && error?.code === "permission-denied"
       ? "الرقم مستخدم بالفعل، استخدم رقمًا آخر. إذا كان الرقم جديدًا، تأكد من نشر قواعد Firestore المحدّثة."
       : form.dataset.form === "whatsapp-share" && error?.code === "permission-denied"
@@ -2762,13 +2887,32 @@ async function loginWithGoogle() {
   state.error = "";
   render();
   try {
-    await signInWithPopup(auth, googleProvider);
+    const result = await signInWithPopup(auth, googleProvider);
+    if (state.emailLinkCredential) {
+      if (result.user.email?.toLowerCase() !== state.emailLinkEmail.toLowerCase()) {
+        await signOut(auth);
+        throw new Error("اختر حساب Google المرتبط بنفس البريد الإلكتروني لإكمال الربط.");
+      }
+      await linkWithCredential(result.user, state.emailLinkCredential);
+      state.emailLinkCredential = null;
+      state.emailLinkConflict = false;
+      clearEmailLinkUrl();
+      notify("تم ربط البريد بحسابك بنجاح. يمكنك استخدام رابط البريد للدخول لاحقاً.");
+    }
   } catch (error) {
     fail(error);
   } finally {
     state.busy = false;
     render();
   }
+}
+
+function clearEmailLinkUrl() {
+  const url = new URL(location.href);
+  for (const key of ["apiKey", "mode", "oobCode", "continueUrl", "lang", "tenantId"]) {
+    url.searchParams.delete(key);
+  }
+  history.replaceState(null, document.title, `${url.pathname}${url.search}${url.hash}`);
 }
 
 async function enableStudentCodeLogin() {
@@ -2781,26 +2925,16 @@ async function enableStudentCodeLogin() {
   let code = null;
   try {
     const currentCode = linkedLoginCode(state.user);
-    const previousCode = state.studentLoginCode || currentCode;
     code = currentCode && /^\d{8}$/.test(currentCode)
       ? currentCode
       : createNumericLoginCode();
     state.user = await linkNumericLoginCode(auth.currentUser || state.user, code);
-    await saveNumericLoginCode(state.user.uid, code, previousCode);
     state.studentLoginCode = code;
+    await saveNumericLoginCode(state.user.uid, code);
     notify("تم تفعيل الدخول بالكود الرقمي. احتفظ به بسرية.");
   } catch (error) {
     console.error("Student code-login setup failed.", error);
-    let setupError = error;
-    if (code && !state.user.providerData.some((item) => item.providerId === "password")) {
-      try {
-        await saveNumericLoginCode(state.user.uid, code);
-      } catch (saveError) {
-        console.error("Student login code could not be saved to Firestore.", saveError);
-        setupError = saveError;
-      }
-    }
-    state.error = loginCodeSetupError(setupError);
+    state.error = loginCodeSetupError(error);
   } finally {
     state.busy = false;
     render();
@@ -2942,6 +3076,25 @@ async function moveEducationItem(action, itemId) {
 
 async function clickAction(action, target, originalTarget) {
   switch (action) {
+    case "parent-code-login":
+      state.modal = "parent-code-login";
+      state.error = "";
+      render();
+      break;
+    case "parent-dashboard-logout":
+      state.parentDashboard = null;
+      state.error = "";
+      render();
+      break;
+    case "toggle-login-faq":
+      state.loginFaqOpen = !state.loginFaqOpen;
+      render();
+      if (state.loginFaqOpen) {
+        requestAnimationFrame(() => {
+          document.querySelector(".login-faq")?.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      }
+      break;
     case "google-login":
       await loginWithGoogle();
       break;
@@ -3124,6 +3277,13 @@ async function clickAction(action, target, originalTarget) {
       state.editingLessonId = null;
       state.editingExamKey = null;
       state.error = "";
+      render();
+      break;
+    case "close-email-link-modal":
+      if (state.modal !== "email-link-complete") break;
+      state.modal = "";
+      state.error = "";
+      clearEmailLinkUrl();
       render();
       break;
     case "backdrop":

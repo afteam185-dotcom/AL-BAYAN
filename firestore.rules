@@ -4,9 +4,13 @@ service cloud.firestore {
     function signedIn() {
       return request.auth != null;
     }
+    function verifiedStudentSignIn() {
+      return signedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.firebase.sign_in_provider in ['google.com', 'password'];
+    }
     function isAdmin() {
       return signedIn()
-        && request.auth.token.firebase.sign_in_provider == 'google.com'
         && request.auth.uid in [
           'J9BuDGBCXTced8WtkJsjDQUw94g2',
           'BrequkkRPuRVaLgmlN8i8tMmN7I2',
@@ -55,8 +59,7 @@ service cloud.firestore {
     function validStudentCounterCreate(statId) {
       let profilePath = /databases/$(database)/documents/profiles/$(request.auth.uid);
       return statId == 'catalog'
-        && signedIn()
-        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && verifiedStudentSignIn()
         && request.resource.data.keys().hasOnly(['studentCount', 'updatedAt'])
         && request.resource.data.studentCount == 1
         && request.resource.data.updatedAt == request.time
@@ -68,8 +71,7 @@ service cloud.firestore {
     function validStudentCounterIncrement(statId) {
       let profilePath = /databases/$(database)/documents/profiles/$(request.auth.uid);
       return statId == 'catalog'
-        && signedIn()
-        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && verifiedStudentSignIn()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
           'studentCount', 'updatedAt'
         ])
@@ -131,6 +133,36 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/chatRooms/$(roomId)/messages/$(messageId)).data.createdAt == request.time
         && getAfter(/databases/$(database)/documents/chatRooms/$(roomId)/messages/$(messageId)).data.expiresAt == null;
     }
+    function validStudentSupportSystemMessage(roomId, messageId) {
+      let roomPath = /databases/$(database)/documents/chatRooms/$(roomId);
+      let room = getAfter(roomPath).data;
+      return hasActiveProfile()
+        && roomId == 'support_' + request.auth.uid
+        && (!exists(roomPath) || get(roomPath).data.awaitingAdminReply != true)
+        && room.studentUid == request.auth.uid
+        && room.awaitingAdminReply == true
+        && room.adminReplyAt == null
+        && room.latestSenderId == request.auth.uid
+        && room.latestSenderName == get(
+          /databases/$(database)/documents/profiles/$(request.auth.uid)
+        ).data.fullName
+        && room.latestMessageAt == request.time
+        && room.lastMessageId is string
+        && room.lastMessageId != messageId
+        && existsAfter(/databases/$(database)/documents/chatRooms/$(roomId)/messages/$(room.lastMessageId))
+        && getAfter(
+          /databases/$(database)/documents/chatRooms/$(roomId)/messages/$(room.lastMessageId)
+        ).data.senderId == request.auth.uid
+        && getAfter(
+          /databases/$(database)/documents/chatRooms/$(roomId)/messages/$(room.lastMessageId)
+        ).data.kind == 'student'
+        && getAfter(
+          /databases/$(database)/documents/chatRooms/$(roomId)/messages/$(room.lastMessageId)
+        ).data.createdAt == request.time
+        && room.latestMessage == getAfter(
+          /databases/$(database)/documents/chatRooms/$(roomId)/messages/$(room.lastMessageId)
+        ).data.text;
+    }
     function validChatMessage(roomId, messageId) {
       return validChatMessageFields()
         && (
@@ -187,15 +219,12 @@ service cloud.firestore {
             )
           )
           || (
-            hasActiveProfile()
-            && roomId == 'support_' + request.auth.uid
+            validStudentSupportSystemMessage(roomId, messageId)
             && request.resource.data.senderId == 'system'
             && request.resource.data.senderName == 'AL BAYAN'
             && request.resource.data.text == 'تم استلام رسالتك، وسيتم الرد عليك خلال 24 ساعة.'
             && request.resource.data.kind == 'system'
             && request.resource.data.expiresAt == null
-            && getAfter(/databases/$(database)/documents/chatRooms/$(roomId)).data.studentUid == request.auth.uid
-            && getAfter(/databases/$(database)/documents/chatRooms/$(roomId)).data.awaitingAdminReply == true
           )
         );
     }
@@ -264,7 +293,7 @@ service cloud.firestore {
     }
     function validStudentProfile(uid) {
       return isSelf(uid)
-        && request.auth.token.firebase.sign_in_provider == 'google.com'
+        && verifiedStudentSignIn()
         && !(uid in [
           'J9BuDGBCXTced8WtkJsjDQUw94g2',
           'BrequkkRPuRVaLgmlN8i8tMmN7I2',
@@ -428,7 +457,14 @@ service cloud.firestore {
         && request.resource.data.createdAt == request.time
         && existsAfter(/databases/$(database)/documents/profiles/$(request.auth.uid)/privateAuth/login)
         && getAfter(/databases/$(database)/documents/profiles/$(request.auth.uid)/privateAuth/login).data.loginCode == code;
-      allow update, delete: if false;
+      allow update: if isSelf(resource.data.uid)
+        && code.matches('^[0-9]{8}$')
+        && request.resource.data.keys().hasOnly(['uid', 'createdAt'])
+        && request.resource.data.uid == resource.data.uid
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/profiles/$(request.auth.uid)/privateAuth/login)
+        && getAfter(/databases/$(database)/documents/profiles/$(request.auth.uid)/privateAuth/login).data.loginCode == code;
+      allow delete: if false;
     }
 
     match /chapters/{chapterId} {
@@ -551,7 +587,11 @@ service cloud.firestore {
       match /seen/{uid} {
         allow read: if isSelf(uid) || isAdmin();
         allow create: if isSelf(uid) && hasActiveProfile()
-          && request.resource.data.keys().hasOnly(['seenAt']);
+          && request.resource.data.keys().hasAll(['seenAt'])
+          && request.resource.data.keys().hasOnly(['seenAt'])
+          && request.resource.data.seenAt == request.time
+          && exists(/databases/$(database)/documents/announcements/$(announcementId))
+          && get(/databases/$(database)/documents/announcements/$(announcementId)).data.hidden == false;
         allow update, delete: if false;
       }
     }
@@ -596,7 +636,7 @@ service cloud.firestore {
       allow update, delete: if false;
     }
     match /referralCodes/{code} {
-      allow get: if true;
+      allow get: if signedIn();
       allow list: if false;
       allow create: if signedIn()
         && request.resource.data.keys().hasOnly(['uid'])
