@@ -8,14 +8,11 @@ import {
   isSignInWithEmailLink,
   linkWithCredential,
   onAuthStateChanged,
-  reauthenticateWithCredential,
   sendSignInLinkToEmail,
+  signInWithCustomToken,
   signInWithEmailLink,
-  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
-  updateEmail,
-  updatePassword,
 } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-auth.js";
 import {
   addDoc,
@@ -60,6 +57,7 @@ const functions = getFunctions(app);
 const submitExamAttemptCall = httpsCallable(functions, "submitExamAttempt");
 const gradeExamAttemptCall = httpsCallable(functions, "gradeExamAttempt");
 const migrateLegacyExamsCall = httpsCallable(functions, "migrateLegacyExams");
+const loginStudentWithCodeCall = httpsCallable(functions, "loginStudentWithCode");
 const getParentExamDashboardCall = httpsCallable(functions, "getParentExamDashboard");
 if (useEmulators) {
   connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
@@ -204,10 +202,6 @@ function createNumericLoginCode() {
   return digits.join("");
 }
 
-function loginEmailForCode(code) {
-  return `${code}@${app.options.projectId}.firebaseapp.com`;
-}
-
 function linkedLoginCode(user) {
   const provider = user?.providerData?.find((item) => item.providerId === "password");
   const email = provider?.email || "";
@@ -216,32 +210,11 @@ function linkedLoginCode(user) {
   return /^\d{8}$/.test(code) || /^\d{24}$/.test(code) ? code : null;
 }
 
-async function linkNumericLoginCode(user, code) {
-  if (linkedLoginCode(user) === code) return user;
-  if (user.providerData.some((item) => item.providerId === "password")) {
-    const oldCode = linkedLoginCode(user);
-    if (!oldCode || !/^\d{8}$/.test(code)) {
-      throw new Error("تعذر تحديث كود الدخول. سجّل الدخول بحساب Google ثم أعد المحاولة.");
-    }
-    await reauthenticateWithCredential(
-      user,
-      EmailAuthProvider.credential(loginEmailForCode(oldCode), oldCode),
-    );
-    await updateEmail(user, loginEmailForCode(code));
-    await updatePassword(user, code);
-    await user.reload();
-    return auth.currentUser || user;
-  }
-  const credential = EmailAuthProvider.credential(loginEmailForCode(code), code);
-  const result = await linkWithCredential(user, credential);
-  return result.user;
-}
-
 async function saveNumericLoginCode(uid, code) {
   if (!/^\d{8}$/.test(code)) throw new Error("كود الدخول يجب أن يتكون من 8 أرقام.");
   const user = auth.currentUser;
-  if (!user || user.uid !== uid || linkedLoginCode(user) !== code) {
-    throw new Error("تعذر حفظ الكود لأن كود الدخول لا يطابق الحساب الحالي.");
+  if (!user || user.uid !== uid) {
+    throw new Error("سجّل الدخول إلى حساب الطالب قبل حفظ كود الدخول.");
   }
   const codeRef = doc(db, "profiles", uid, "privateAuth", "login");
   const existing = await getDoc(codeRef);
@@ -974,10 +947,11 @@ function listenStudentLoginCode(uid) {
     if (state.user?.uid !== uid) return;
     const storedCode = snapshot.exists() ? snapshot.data().loginCode : null;
     const authCode = linkedLoginCode(state.user);
-    state.studentLoginCode = authCode || storedCode;
+    state.studentLoginCode = storedCode || authCode;
     render();
-    if (/^\d{8}$/.test(authCode || "") && storedCode !== authCode) {
-      saveNumericLoginCode(uid, authCode).catch(fail);
+    const codeToSave = /^\d{8}$/.test(storedCode || "") ? storedCode : authCode;
+    if (/^\d{8}$/.test(codeToSave || "")) {
+      saveNumericLoginCode(uid, codeToSave).catch(fail);
     }
   });
 }
@@ -2053,11 +2027,11 @@ function modalView() {
     return `<div class="modal-backdrop"><section class="modal-card email-link-modal"><button type="button" class="icon-button email-link-close" data-action="close-email-link-modal" aria-label="إغلاق نافذة تأكيد تسجيل الدخول" title="إغلاق">×</button><div class="modal-heading"><h2>تأكيد تسجيل الدخول بالبريد</h2></div><p class="muted">أدخل البريد الإلكتروني نفسه الذي استلم رابط الدخول عليه.</p><form class="form-grid" data-form="email-link-complete"><label>البريد الإلكتروني<input name="email" type="email" dir="ltr" autocomplete="email" required placeholder="name@example.com"></label>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ تأكيد الدخول..." : "تأكيد الدخول الآمن ←"}</button></form></section></div>`;
   }
   if (state.modal === "code-login") {
-    return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>تسجيل الدخول بالكود</h2><button class="icon-button" data-action="close-modal">×</button></div><p class="muted">أدخل كود الدخول الرقمي المكوّن من 8 أرقام.</p><form class="form-grid" data-form="code-login"><label>كود الطالب<input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9٠-٩۰-۹]{8}" maxlength="8" minlength="8" required dir="ltr" placeholder="••••••••"></label>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ التحقق..." : "دخول آمن ←"}</button></form></section></div>`;
+    return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>تسجيل الدخول بالكود</h2><button class="icon-button" data-action="close-modal">×</button></div><p class="muted">أدخل كود الدخول الرقمي المكوّن من 8 أو 14 رقماً.</p><form class="form-grid" data-form="code-login"><label>كود الطالب<input name="code" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9٠-٩۰-۹]{8}|[0-9٠-٩۰-۹]{14}" maxlength="14" minlength="8" required dir="ltr" placeholder="••••••••"></label>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ التحقق..." : "دخول آمن ←"}</button></form></section></div>`;
   }
   if (state.modal === "student-login-code" && state.studentLoginCode) {
-    const activeCode = linkedLoginCode(state.user) === state.studentLoginCode;
-    return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>كود دخولك الرقمي</h2><button class="icon-button" data-action="close-modal">×</button></div><p class="muted">${activeCode && /^\d{8}$/.test(state.studentLoginCode) ? "احتفظ بهذا الكود بسرية؛ يمكن استخدامه وحده للدخول إلى حسابك." : "حدّث الكود إلى 8 أرقام لتسجيل الدخول به. استخدم Google إلى أن يكتمل التحديث."}</p><div class="profile-details"><div><span>كود الطالب — ${state.studentLoginCode.length} أرقام</span><b class="code" dir="ltr">${h(state.studentLoginCode)}</b></div></div><div class="form-grid"><button type="button" class="button button-outline" data-copy="${h(state.studentLoginCode)}">نسخ الكود</button>${activeCode && /^\d{8}$/.test(state.studentLoginCode) ? "" : `<button class="button button-primary" data-action="enable-code-login" ${state.busy ? "disabled" : ""}>${state.studentLoginCode.length === 24 ? "تحديث الكود إلى 8 أرقام" : "تفعيل كود الدخول"}</button>`}</div>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}</section></div>`;
+    const activeCode = /^\d{8}$/.test(state.studentLoginCode);
+    return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>كود دخولك الرقمي</h2><button class="icon-button" data-action="close-modal">×</button></div><p class="muted">${activeCode ? "احتفظ بهذا الكود بسرية؛ يمكن استخدامه وحده للدخول إلى حسابك." : "حدّث الكود إلى 8 أرقام لتسجيل الدخول به."}</p><div class="profile-details"><div><span>كود الطالب — ${state.studentLoginCode.length} أرقام</span><b class="code" dir="ltr">${h(state.studentLoginCode)}</b></div></div><div class="form-grid"><button type="button" class="button button-outline" data-copy="${h(state.studentLoginCode)}">نسخ الكود</button>${activeCode ? "" : `<button class="button button-primary" data-action="enable-code-login" ${state.busy ? "disabled" : ""}>${state.studentLoginCode.length === 24 ? "تحديث الكود إلى 8 أرقام" : "تفعيل كود الدخول"}</button>`}</div>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}</section></div>`;
   }
   if (state.modal === "whatsapp-share") {
     return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>أضف رقم صديق</h2><button class="icon-button" data-action="close-modal">×</button></div><p class="muted">أدخل رقم واتساب بصيغة صحيحة ومختلفاً. يُحتسب الرقم فور إضافته؛ إرسال الرسالة أو تسجيل الصديق غير مطلوب.</p><form class="form-grid" data-form="whatsapp-share"><label>رقم واتساب مع مفتاح الدولة<input name="phone" type="tel" inputmode="tel" autocomplete="tel" required placeholder="+20 10 1234 5678 أو 01012345678"></label><small class="referral-hint">نتحقق من صيغة الرقم وتكراره في حسابك فقط، ولا نستطيع تأكيد أنه رقم فعّال دون تحقق خارجي.</small>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ حفظ الرقم..." : "إضافة الرقم ←"}</button></form></section></div>`;
@@ -2068,7 +2042,7 @@ function modalView() {
   }
   if (state.modal === "profile") {
     const loginCode = state.studentLoginCode || linkedLoginCode(state.user);
-    const codeEnabled = Boolean(loginCode && /^\d{8}$/.test(loginCode) && linkedLoginCode(state.user) === loginCode);
+    const codeEnabled = Boolean(loginCode && /^\d{8}$/.test(loginCode));
     return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>إعدادات الحساب</h2><button class="icon-button" data-action="close-modal">×</button></div>
       ${state.admin ? `<div class="profile-details"><div><span>الحساب</span><b>${h(state.user.email || "دخول آمن للمشرف")}</b></div><div><span>الدور</span><b>مشرف AL BAYAN</b></div><button class="button button-outline" data-action="logout">تسجيل الخروج</button></div>` : `<form class="form-grid" data-form="school-info"><p class="muted">كود الدعوة: <b class="code">${h(state.profile.studentCode || "—")}</b></p><div class="profile-details"><div><span>كود الدخول الرقمي (سري)</span><b class="code" dir="ltr">${h(loginCode || "غير مفعّل")}</b></div><small>لا تشارك كود الدخول مع أي شخص.</small><button type="button" class="button button-outline" data-action="enable-code-login" ${state.busy || codeEnabled ? "disabled" : ""}>${codeEnabled ? "كود الدخول مفعّل ✓" : loginCode && /^\d{24}$/.test(loginCode) ? "تحديث الكود إلى 8 أرقام" : loginCode ? "تفعيل كود الدخول" : "إنشاء كود دخول رقمي"}</button>${loginCode ? `<button type="button" class="text-button" data-copy="${h(loginCode)}">نسخ كود الدخول</button>` : ""}</div><label>الصف الدراسي<select name="grade">${gradeOptions(state.profile.grade)}</select></label><label>المسار<select name="track">${trackOptions(state.profile.track)}</select></label><button class="button button-primary">حفظ التعديلات</button><button type="button" class="button button-outline" data-action="logout">تسجيل الخروج</button></form>`}</section></div>`;
   }
@@ -2438,8 +2412,13 @@ async function handleSubmit(event) {
       }
       case "code-login": {
         const code = latinDigits(data.code).trim();
-        if (!/^\d{8}$/.test(code)) throw new Error("أدخل كود الدخول المكوّن من 8 أرقام.");
-        const credential = await signInWithEmailAndPassword(auth, loginEmailForCode(code), code);
+        if (!/^(?:\d{8}|\d{14})$/.test(code)) {
+          throw new Error("أدخل كود الدخول المكوّن من 8 أو 14 رقماً.");
+        }
+        const result = await loginStudentWithCodeCall({ loginCode: code });
+        const token = result.data?.token;
+        if (typeof token !== "string") throw new Error("تعذر التحقق من كود الدخول.");
+        const credential = await signInWithCustomToken(auth, token);
         await credential.user.getIdToken(true);
         const profileSnapshot = await getDoc(doc(db, "profiles", credential.user.uid));
         if (!profileSnapshot.exists()) {
@@ -2538,7 +2517,6 @@ async function handleSubmit(event) {
         state.studentLoginCode = loginCode;
         state.modal = "student-login-code";
         try {
-          state.user = await linkNumericLoginCode(state.user, loginCode);
           await saveNumericLoginCode(state.user.uid, loginCode);
           notify("تم إنشاء حسابك وتفعيل كود الدخول الرقمي.");
         } catch (error) {
@@ -2928,7 +2906,6 @@ async function enableStudentCodeLogin() {
     code = currentCode && /^\d{8}$/.test(currentCode)
       ? currentCode
       : createNumericLoginCode();
-    state.user = await linkNumericLoginCode(auth.currentUser || state.user, code);
     state.studentLoginCode = code;
     await saveNumericLoginCode(state.user.uid, code);
     notify("تم تفعيل الدخول بالكود الرقمي. احتفظ به بسرية.");
