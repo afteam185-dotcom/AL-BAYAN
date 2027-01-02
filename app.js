@@ -2324,7 +2324,7 @@ function announcementsView() {
   return `<div class="announcements-page"><div class="page-title-row"><div><span class="eyebrow">من فريق AL BAYAN</span><h1>الإعلانات والرسائل</h1><p>آخر الأخبار والتنبيهات المهمة للطلاب.</p></div><span class="privacy-badge">▧ ${state.announcements.length} رسالة</span></div>
     ${state.admin ? `<form class="panel announcement-form" data-form="announcement"><h2>إرسال إعلان جديد</h2><div class="form-row"><input name="title" required placeholder="عنوان الإعلان"><button class="button button-primary">إرسال للجميع →</button></div><textarea name="body" required rows="3" placeholder="اكتب رسالتك للطلاب..."></textarea></form>` : ""}
     ${announcementsContent}
-    <footer class="announcement-credit"><span class="announcement-credit-label" dir="ltr">DESIGNED BY <strong>AF</strong></span><a class="announcement-credit-link" href="${h(whatsappUrl)}" target="_blank" rel="noopener noreferrer" dir="ltr" aria-label="تواصل عبر واتساب على الرقم 01557460749"><span aria-hidden="true">↗</span> 01557460749</a></footer></div>`;
+    <footer class="announcement-credit"><span class="announcement-credit-label" dir="ltr">DESIGNED BY <a class="announcement-credit-af" href="${h(whatsappUrl)}" target="_blank" rel="noopener noreferrer" aria-label="تواصل عبر واتساب على الرقم 01557460749">AF</a></span></footer></div>`;
 }
 
 function adminView() {
