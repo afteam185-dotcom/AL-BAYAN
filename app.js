@@ -1797,7 +1797,13 @@ function brand() {
   return `<div class="brand"><img src="./logo.jpeg?v=21" alt="شعار منصة البيان التعليمية"><span><b>AL BAYAN</b><small>منصة الأستاذ مؤمن مصطفى</small></span></div>`;
 }
 
+function designerWhatsappUrl() {
+  const contactMessage = encodeURIComponent("أهلاً، تواصلت معاك من خلال منصة مؤمن مصطفى العربية بخصوص إنشاء موقع إلكتروني.");
+  return `https://wa.me/201557460749?text=${contactMessage}`;
+}
+
 function loginView() {
+  const whatsappUrl = designerWhatsappUrl();
   return `<div class="login-screen">
     <div class="login-glow glow-one"></div><div class="login-glow glow-two"></div>
     <div class="login-layout">
@@ -1831,7 +1837,7 @@ function loginView() {
         <button class="button button-outline button-wide login-parent-button" data-action="parent-code-login">دخول ولي الأمر بالكود الرقمي</button>
         <div class="login-separator"><span>تسجيل آمن وسريع</span></div>
         <div class="login-note"><span>♢</span><span>بيانات حسابك محمية ولا نشاركها مع الآخرين.</span></div>
-        <div class="login-footer">بالمتابعة، أنت توافق على استخدام المنصة بشكل مسؤول.</div>
+        <div class="login-footer">بالمتابعة، أنت توافق على استخدام المنصة بشكل مسؤول.<span class="login-credit" dir="ltr">DESIGNED BY <a class="announcement-credit-af" href="${h(whatsappUrl)}" target="_blank" rel="noopener noreferrer" aria-label="تواصل عبر واتساب على الرقم 01557460749">AF</a></span></div>
       </section>
     </div>
     <section class="login-faq" aria-labelledby="login-faq-title">
@@ -2314,8 +2320,7 @@ function supportInboxView() {
 }
 
 function announcementsView() {
-  const contactMessage = encodeURIComponent("أهلاً، تواصلت معاك من خلال منصة مؤمن مصطفى العربية بخصوص إنشاء موقع إلكتروني.");
-  const whatsappUrl = `https://wa.me/201557460749?text=${contactMessage}`;
+  const whatsappUrl = designerWhatsappUrl();
   const announcementsContent = state.announcementsLoading
     ? `<div class="announcement-list full-list" role="status" aria-label="جارٍ تحميل الإعلانات" aria-busy="true">${Array.from({ length: 3 }, skeletonAnnouncementCard).join("")}</div>`
     : state.announcements.length
