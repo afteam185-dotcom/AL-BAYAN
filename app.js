@@ -92,9 +92,15 @@ const state = {
   nav: "home",
   navHistory: [],
   courses: [],
+  coursesLoading: true,
   platforms: [],
+  platformsLoading: true,
+  announcementsLoading: true,
   groupChatLocked: false,
   catalogCount: 0,
+  availableExamCount: 0,
+  examCountByCourse: {},
+  completedExamCount: 0,
   studentCount: 0,
   chapters: [],
   lessons: [],
@@ -110,6 +116,7 @@ const state = {
   supportDraftOpen: false,
   announcements: [],
   announcementSlideIndex: 0,
+  unreadAnnouncementIds: [],
   warnings: [],
   students: [],
   deviceCounts: {},
@@ -120,6 +127,11 @@ const state = {
   examProgressLoading: false,
   examAttempt: null,
   examStartedLessonId: "",
+  examStartedAt: 0,
+  examSubmissionStartedAt: 0,
+  examTimedOut: false,
+  examAnswerDraft: {},
+  examSubmitConfirmed: false,
   editingExamKey: null,
   legacyExamsChecked: false,
   supportTarget: "",
@@ -129,6 +141,7 @@ const state = {
   installPrompt: null,
   installed: false,
   modal: isSignInWithEmailLink(auth, location.href) ? "email-link-complete" : "",
+  logoutReturnModal: "",
   editingCourseId: null,
   editingExternalPlatformId: null,
   editingChapterId: null,
@@ -143,12 +156,15 @@ let lessonSubscriptionCourseId = null;
 let lessonSubscriptionVersion = 0;
 let announcementExpiryTimer = null;
 let announcementCarouselTimer = null;
+let announcementReadStateVersion = 0;
 let chatExpiryTimer = null;
 let supportReplyTimer = null;
+let examCountdownInterval = null;
 let examAttemptUnsubscribe = null;
 const supportHistoryUpdates = new Set();
 const supportHistoryRooms = new Set();
 const supportPreviewLoads = new Set();
+const announcementSeenWrites = new Set();
 
 function h(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) => ({
@@ -262,8 +278,20 @@ function messageFromError(error) {
   }
   if (code.includes("unauthenticated")) return "سجّل الدخول مرة أخرى.";
   if (code.includes("resource-exhausted")) return message || "تم الوصول إلى الحد المسموح.";
-  if (code.includes("permission-denied")) return message || "ليس لديك صلاحية لتنفيذ هذا الإجراء.";
+  if (code.includes("permission-denied") || /missing or insufficient permissions/i.test(message)) {
+    return /missing or insufficient permissions/i.test(message)
+      ? "ليس لديك صلاحية لتنفيذ هذا الإجراء."
+      : message || "ليس لديك صلاحية لتنفيذ هذا الإجراء.";
+  }
   if (code.includes("unavailable")) return "تعذر الاتصال بالخدمة. تحقق من الإنترنت وحاول مجدداً.";
+  if (code === "functions/not-found") {
+    return message && message.trim().toUpperCase() !== "NOT_FOUND"
+      ? message
+      : "خدمة Firebase المطلوبة غير منشورة. انشر الوظائف المحدّثة ثم حاول مرة أخرى.";
+  }
+  if (code === "functions/internal" || code === "functions/unknown") {
+    return "حدث خطأ داخل خدمة Firebase أثناء تنفيذ العملية. حاول مرة أخرى، وإذا تكرر الخطأ راجع سجلات Cloud Functions.";
+  }
   if (code.includes("internal") || message.trim().toUpperCase() === "INTERNAL") {
     return "حدث خطأ أثناء تنفيذ العملية. حاول مرة أخرى.";
   }
@@ -699,14 +727,88 @@ function learnCatalogCount() {
   return Number(state.catalogCount || 0);
 }
 
+function clearDashboardExamCountListeners() {
+  for (const key of [...unsubscribers.keys()]) {
+    if (key === "dashboard-exam-count" || key.startsWith("dashboard-exam-count:")
+      || key === "dashboard-completed-exam-count") {
+      unsubscribers.get(key)?.();
+      unsubscribers.delete(key);
+    }
+  }
+  state.availableExamCount = 0;
+  state.examCountByCourse = {};
+  state.completedExamCount = 0;
+}
+
+function listenDashboardExamCounts(courses = []) {
+  if (state.admin) {
+    listen("dashboard-exam-count", query(collection(db, "lessons"), where("type", "==", "exam")), (snapshot) => {
+      if (!state.admin) return;
+      state.availableExamCount = snapshot.size;
+      render();
+    });
+    return;
+  }
+
+  const audienceKey = currentAudienceKey(state.profile);
+  const desiredKeys = new Set(courses.map((course) => `dashboard-exam-count:${audienceKey}:${course.id}`));
+  for (const key of [...unsubscribers.keys()]) {
+    if (key.startsWith("dashboard-exam-count:") && !desiredKeys.has(key)) {
+      unsubscribers.get(key)?.();
+      unsubscribers.delete(key);
+      const remainingCounts = { ...state.examCountByCourse };
+      delete remainingCounts[key];
+      state.examCountByCourse = remainingCounts;
+    }
+  }
+  for (const course of courses) {
+    const key = `dashboard-exam-count:${audienceKey}:${course.id}`;
+    if (unsubscribers.has(key)) continue;
+    listen(key, query(
+      collection(db, "studentCatalog", audienceKey, "courses", course.id, "lessons"),
+      where("type", "==", "exam"),
+    ), (snapshot) => {
+      if (currentAudienceKey(state.profile) !== audienceKey
+        || !state.courses.some((item) => item.id === course.id)) return;
+      state.examCountByCourse = { ...state.examCountByCourse, [key]: snapshot.size };
+      state.availableExamCount = Object.values(state.examCountByCourse)
+        .reduce((total, count) => total + count, 0);
+      render();
+    });
+  }
+  state.availableExamCount = Object.values(state.examCountByCourse)
+    .reduce((total, count) => total + count, 0);
+}
+
+function listenCompletedExamCount() {
+  const admin = state.admin;
+  const studentUid = state.user?.uid;
+  const attemptsQuery = admin
+    ? collection(db, "examAttempts")
+    : query(collection(db, "examAttempts"), where("studentUid", "==", studentUid));
+  listen("dashboard-completed-exam-count", attemptsQuery, (snapshot) => {
+    if (state.admin !== admin || (!admin && state.user?.uid !== studentUid)) return;
+    state.completedExamCount = admin
+      ? snapshot.size
+      : new Set(snapshot.docs
+        .map((attempt) => attempt.data().lessonId)
+        .filter((lessonId) => typeof lessonId === "string" && lessonId.length > 0)).size;
+    render();
+  });
+}
+
 function studentCommunityCount() {
   const studentCount = Number(state.studentCount);
   return Number.isFinite(studentCount) ? Math.max(0, Math.floor(studentCount)) : 0;
 }
 
 function clearSubscriptions() {
+  stopExamCountdown();
   for (const unsubscribe of unsubscribers.values()) unsubscribe();
   unsubscribers.clear();
+  state.availableExamCount = 0;
+  state.examCountByCourse = {};
+  state.completedExamCount = 0;
   stopExamAttemptListener();
   sharedDataSubscriptionKey = null;
   lessonSubscriptionCourseId = null;
@@ -720,6 +822,8 @@ function clearSubscriptions() {
   chatExpiryTimer = null;
   supportReplyTimer = null;
   state.announcementSlideIndex = 0;
+  state.unreadAnnouncementIds = [];
+  announcementReadStateVersion += 1;
 }
 
 function listen(key, reference, next, error = fail) {
@@ -742,10 +846,16 @@ function watchExamAttempt(attemptId) {
 }
 
 async function loadStudentExamProgress(lesson) {
+  stopExamCountdown();
   stopExamAttemptListener();
   state.examProgress = null;
   state.examAttempt = null;
   state.examStartedLessonId = "";
+  state.examStartedAt = 0;
+  state.examSubmissionStartedAt = 0;
+  state.examTimedOut = false;
+  state.examAnswerDraft = {};
+  state.examSubmitConfirmed = false;
   state.examProgressLoading = true;
   render();
   try {
@@ -754,12 +864,140 @@ async function loadStudentExamProgress(lesson) {
       ? { lessonId: lesson.id, ...progressSnapshot.data() }
       : { lessonId: lesson.id, attemptsUsed: 0, attemptLimit: lesson.attemptLimit };
     if (state.examProgress.latestAttemptId) watchExamAttempt(state.examProgress.latestAttemptId);
+    const savedSession = readExamSession(lesson.id);
+    if (savedSession) {
+      state.examStartedLessonId = lesson.id;
+      state.examStartedAt = savedSession.startedAt;
+      state.examAnswerDraft = savedSession.answers;
+      state.examTimedOut = savedSession.timedOut
+        || (examDurationMinutes(lesson) > 0
+          && Date.now() >= savedSession.startedAt + examDurationMinutes(lesson) * 60_000);
+    }
   } catch (error) {
     fail(error);
   } finally {
     state.examProgressLoading = false;
     render();
+    if (state.examStartedLessonId === lesson.id) startExamCountdown();
   }
+}
+
+function examSessionKey(lessonId) {
+  return state.user?.uid && lessonId
+    ? `al-bayan-exam:${state.user.uid}:${lessonId}`
+    : "";
+}
+
+function readExamSession(lessonId) {
+  const key = examSessionKey(lessonId);
+  if (!key) return null;
+  try {
+    const saved = sessionStorage.getItem(key);
+    if (!saved) return null;
+    const session = JSON.parse(saved);
+    if (!Number.isFinite(session.startedAt) || session.startedAt <= 0
+      || !session.answers || typeof session.answers !== "object" || Array.isArray(session.answers)) {
+      throw new Error("بيانات جلسة الامتحان المحفوظة غير صالحة.");
+    }
+    return {
+      startedAt: session.startedAt,
+      answers: session.answers,
+      timedOut: session.timedOut === true,
+    };
+  } catch (error) {
+    try {
+      sessionStorage.removeItem(key);
+    } catch (removeError) {
+      console.error("Could not remove invalid saved exam session.", removeError);
+    }
+    console.error("Could not restore saved exam session.", error);
+    fail(error);
+    return null;
+  }
+}
+
+function saveExamSession() {
+  const key = examSessionKey(state.examStartedLessonId);
+  if (!key || !state.examStartedAt) return;
+  try {
+    sessionStorage.setItem(key, JSON.stringify({
+      startedAt: state.examStartedAt,
+      answers: state.examAnswerDraft,
+      timedOut: state.examTimedOut,
+    }));
+  } catch (error) {
+    console.error("Could not save the student's exam session.", error);
+    state.error = "تعذر حفظ نسخة احتياطية من إجاباتك على هذا الجهاز.";
+  }
+}
+
+function clearExamSession(lessonId) {
+  const key = examSessionKey(lessonId);
+  if (!key) return;
+  try {
+    sessionStorage.removeItem(key);
+  } catch (error) {
+    console.error("Could not clear the completed exam session.", error);
+  }
+}
+
+function examDurationMinutes(lesson) {
+  const minutes = Number(lesson?.timeLimitMinutes || 0);
+  return Number.isSafeInteger(minutes) && minutes > 0 ? minutes : 0;
+}
+
+function examCountdownText(milliseconds) {
+  const totalSeconds = Math.max(0, Math.ceil(milliseconds / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = String(Math.floor(totalSeconds / 60) % 60).padStart(2, "0");
+  const seconds = String(totalSeconds % 60).padStart(2, "0");
+  return `الوقت المتبقي: ${hours ? `${String(hours).padStart(2, "0")}:` : ""}${minutes}:${seconds}`;
+}
+
+function stopExamCountdown() {
+  if (examCountdownInterval !== null) window.clearInterval(examCountdownInterval);
+  examCountdownInterval = null;
+}
+
+function startExamCountdown() {
+  stopExamCountdown();
+  const lesson = state.selectedLesson;
+  const duration = examDurationMinutes(lesson);
+  if (!lesson || state.examStartedLessonId !== lesson.id || !duration || !state.examStartedAt) return;
+  const deadline = state.examStartedAt + duration * 60_000;
+  const updateCountdown = () => {
+    if (state.selectedLesson?.id !== lesson.id || state.examStartedLessonId !== lesson.id) {
+      stopExamCountdown();
+      return;
+    }
+    const remaining = Math.max(0, deadline - Date.now());
+    const countdown = root.querySelector("[data-exam-countdown]");
+    if (countdown) countdown.textContent = examCountdownText(remaining);
+    if (remaining === 0) {
+      stopExamCountdown();
+      expireExamAttempt(lesson.id);
+    }
+  };
+  updateCountdown();
+  if (Date.now() < deadline) examCountdownInterval = window.setInterval(updateCountdown, 1000);
+}
+
+function expireExamAttempt(lessonId) {
+  if (state.examStartedLessonId !== lessonId) return;
+  const lesson = state.selectedLesson;
+  const deadline = state.examStartedAt + examDurationMinutes(lesson) * 60_000;
+  if (state.busy && state.examSubmissionStartedAt && state.examSubmissionStartedAt < deadline) return;
+  const form = root.querySelector(".exam-attempt-form");
+  if (form?.dataset.lesson === lessonId) state.examAnswerDraft = currentFormData(form);
+  state.examTimedOut = true;
+  saveExamSession();
+  if (state.busy) return;
+  if (!form || form.dataset.lesson !== lessonId) return;
+  state.modal = "";
+  state.error = "";
+  state.examSubmitConfirmed = true;
+  saveExamSession();
+  form.requestSubmit();
 }
 
 let publicStatsWrite = "";
@@ -957,6 +1195,7 @@ function listenStudentLoginCode(uid) {
 }
 
 function listenAnnouncements() {
+  state.announcementsLoading = true;
   const announcementsQuery = state.admin
     ? query(collection(db, "announcements"), orderBy("createdAt", "desc"))
     : query(
@@ -968,9 +1207,19 @@ function listenAnnouncements() {
     state.announcements = snapshot.docs
         .filter((item) => state.admin || item.data().hidden !== true)
       .map((item) => ({ id: item.id, ...item.data() }));
+    state.announcementsLoading = false;
     state.announcementSlideIndex = 0;
-    if (state.nav === "updates" && !state.admin) markAnnouncementsSeen();
+    if (state.admin) {
+      state.unreadAnnouncementIds = [];
+    } else if (state.nav === "updates") {
+      markAnnouncementsSeen();
+    } else {
+      refreshUnreadAnnouncements();
+    }
     render();
+  }, (error) => {
+    state.announcementsLoading = false;
+    fail(error);
   });
 }
 
@@ -979,13 +1228,19 @@ function listenSharedData() {
     ? `admin:${state.user?.uid || ""}`
     : `student:${state.user?.uid || ""}:${state.profile?.grade || ""}:${state.profile?.track || ""}:${state.profile?.isActive || false}:${state.profile?.whatsappShareCount || 0}`;
   if (sharedDataSubscriptionKey === subscriptionKey) return;
+  clearDashboardExamCountListeners();
   sharedDataSubscriptionKey = subscriptionKey;
   if (!state.admin && (!state.profile || !state.profile.isActive)) {
     state.courses = [];
+    state.coursesLoading = false;
     state.platforms = [];
+    state.platformsLoading = false;
     state.catalogCount = 0;
     state.studentCount = 0;
     state.announcements = [];
+    state.announcementsLoading = false;
+    state.unreadAnnouncementIds = [];
+    announcementReadStateVersion += 1;
     window.clearTimeout(announcementExpiryTimer);
     announcementExpiryTimer = null;
     for (const key of [...unsubscribers.keys()]) {
@@ -997,7 +1252,11 @@ function listenSharedData() {
     }
     return;
   }
+  state.coursesLoading = true;
+  state.platformsLoading = true;
   listenCatalogCount();
+  if (state.admin) listenDashboardExamCounts();
+  listenCompletedExamCount();
   for (const key of [...unsubscribers.keys()]) {
     if (key === "courses" || key === "courses-student") {
       unsubscribers.get(key)?.();
@@ -1008,6 +1267,8 @@ function listenSharedData() {
     const sortedRecords = records.slice().sort((a, b) =>
       (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
     state.courses = sortedRecords;
+    state.coursesLoading = false;
+    if (!state.admin) listenDashboardExamCounts(sortedRecords);
     if (state.admin) {
       state.catalogCount = records.length;
       syncPublicStats();
@@ -1034,18 +1295,28 @@ function listenSharedData() {
       const records = snapshot.docs.map((item) => ({ id: item.id, ...item.data() }));
       records.forEach((course) => migrateCourseAudience(course));
       updateCourses(records);
+    }, (error) => {
+      state.coursesLoading = false;
+      fail(error);
     });
   } else {
     const audienceKey = currentAudienceKey(state.profile);
     listen("courses-student", collection(db, "studentCatalog", audienceKey, "courses"), (snapshot) => {
       updateCourses(snapshot.docs.map((item) => ({ id: item.id, ...item.data() })));
+    }, (error) => {
+      state.coursesLoading = false;
+      fail(error);
     });
   }
   listen("external-platforms", collection(db, "externalPlatforms"), (snapshot) => {
     state.platforms = snapshot.docs
       .map((item) => ({ id: item.id, ...item.data() }))
       .sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+    state.platformsLoading = false;
     render();
+  }, (error) => {
+    state.platformsLoading = false;
+    fail(error);
   });
   listenAnnouncements();
 
@@ -1072,11 +1343,40 @@ function listenSharedData() {
 
 async function markAnnouncementsSeen() {
   if (!state.user || state.admin) return;
+  const uid = state.user.uid;
+  const announcements = state.announcements.slice();
+  state.unreadAnnouncementIds = [];
+  announcementReadStateVersion += 1;
   try {
-    await Promise.all(state.announcements.map(async (announcement) => {
-      const seenRef = doc(db, "announcements", announcement.id, "seen", state.user.uid);
-      if (!(await getDoc(seenRef)).exists()) await setDoc(seenRef, { seenAt: serverTimestamp() });
+    await Promise.all(announcements.map(async (announcement) => {
+      const writeKey = `${announcement.id}:${uid}`;
+      if (announcementSeenWrites.has(writeKey)) return;
+      announcementSeenWrites.add(writeKey);
+      try {
+        const seenRef = doc(db, "announcements", announcement.id, "seen", uid);
+        if (!(await getDoc(seenRef)).exists()) await setDoc(seenRef, { seenAt: serverTimestamp() });
+      } finally {
+        announcementSeenWrites.delete(writeKey);
+      }
     }));
+  } catch (error) {
+    fail(error);
+  }
+}
+
+async function refreshUnreadAnnouncements() {
+  if (!state.user || state.admin) return;
+  const uid = state.user.uid;
+  const requestVersion = ++announcementReadStateVersion;
+  const announcementIds = state.announcements.map((announcement) => announcement.id);
+  try {
+    const unreadIds = await Promise.all(announcementIds.map(async (id) => {
+      const seenRef = doc(db, "announcements", id, "seen", uid);
+      return (await getDoc(seenRef)).exists() ? null : id;
+    }));
+    if (requestVersion !== announcementReadStateVersion || state.user?.uid !== uid) return;
+    state.unreadAnnouncementIds = unreadIds.filter(Boolean);
+    render();
   } catch (error) {
     fail(error);
   }
@@ -1333,7 +1633,7 @@ async function writeChatMessage(value) {
   const support = state.nav === "support";
   const isAdminSender = state.admin;
   if (!support && !isAdminSender && state.groupChatLocked) {
-    throw new Error("الشات الجماعي مغلق حالياً للطلاب. يمكنك قراءة الرسائل فقط.");
+    throw new Error("الكتابة في الشات العام متاحة للمشرف فقط.");
   }
   const recipientUid = support
     ? (isAdminSender ? state.supportTarget : state.user.uid)
@@ -1416,6 +1716,7 @@ async function writeChatMessage(value) {
 }
 
 function startStudentSession(user, profile) {
+  stopExamCountdown();
   state.user = user;
   state.admin = false;
   state.gradingAttempts = [];
@@ -1425,6 +1726,9 @@ function startStudentSession(user, profile) {
   state.examProgressLoading = false;
   state.examAttempt = null;
   state.examStartedLessonId = "";
+  state.examStartedAt = 0;
+  state.examSubmissionStartedAt = 0;
+  state.examTimedOut = false;
   state.editingExamKey = null;
   state.legacyExamsChecked = false;
   state.profile = profile;
@@ -1446,8 +1750,12 @@ onAuthStateChanged(auth, async (user) => {
   state.deviceError = "";
   state.admin = false;
   state.courses = [];
+  state.coursesLoading = true;
   state.platforms = [];
+  state.platformsLoading = true;
   state.platforms = [];
+  state.announcements = [];
+  state.announcementsLoading = true;
   state.chapters = [];
   state.lessons = [];
   state.selectedCourse = null;
@@ -1499,15 +1807,15 @@ function loginView() {
           <h1>تعلّم بذكاء.<br><span>وتقدّم بثقة.</span></h1>
           <p>منصة البيان التعليمية مع الأستاذ مؤمن مصطفى لتعلّم اللغة العربية أونلاين: دروس مبسطة في النحو والبلاغة والأدب والنصوص والقراءة والتعبير، مع تدريبات واختبارات إلكترونية تفاعلية لطلاب الثانوية العامة.</p>
           <div class="feature-strip">
-            <div><span>▤</span><b>محتوى مرتب</b><small>منصة · فصل · درس</small></div>
-            <div><span>ϟ</span><b>تعلّم أسرع</b><small>إجابات بنقرة واحدة</small></div>
-            <div><span>♢</span><b>مساحتك آمنة</b><small>حساب خاص بك</small></div>
+            <div><span class="feature-icon"><img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.19%20PM%20%283%29.jpeg" alt=""></span><b>محتوى مرتب</b><small>منصة · فصل · درس</small></div>
+            <div><span class="feature-icon"><img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.32.48%20PM%20%281%29.jpeg" alt=""></span><b>تعلّم أسرع</b><small>إجابات بنقرة واحدة</small></div>
+            <div><span class="feature-icon"><img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.32.48%20PM.jpeg" alt=""></span><b>مساحتك آمنة</b><small>حساب خاص بك</small></div>
           </div>
         </div>
         <div class="story-foot"><span class="online-dot"></span> منصتك الذكية لكل خطوة</div>
       </section>
       <section class="login-card">
-        <div class="login-icon">⌂</div><span class="eyebrow">أهلاً بك في مجتمعنا</span>
+        <div class="login-icon"><img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.19%20PM%20%283%29.jpeg" alt=""></div><span class="eyebrow">أهلاً بك في مجتمعنا</span>
         <h2>ابدأ رحلتك</h2><p>سجّل دخولك بحساب Google أو ببريدك الإلكتروني للوصول إلى منصتك التعليمية.</p>
         ${state.error && !["code-login", "parent-code-login"].includes(state.modal) ? `<div class="inline-error">${h(state.error)}</div>` : ""}
         ${state.emailLinkConflict ? `<p class="email-link-notice" role="status">هذا البريد مرتبط بحساب Google. سجّل الدخول بذلك الحساب مرة واحدة لربط البريد وتأكيده.</p>` : `<form class="form-grid login-email-form" data-form="email-link-send">
@@ -1605,6 +1913,9 @@ function accessView(title, body) {
 }
 
 function sidebar() {
+  const announcementCount = state.admin
+    ? state.announcements.length
+    : state.unreadAnnouncementIds.length;
   const items = [
     ["home", "الرئيسية", "⌂"],
     ["learning", "امتحاناتك", "▤"],
@@ -1614,7 +1925,7 @@ function sidebar() {
     ...(state.admin ? [["grading", "التصحيح", "✓"], ["admin", "إدارة المنصة", "♢"]] : []),
   ];
   return `<aside class="sidebar">${brand()}<div class="side-label">القائمة الرئيسية</div>
-    <nav class="side-nav">${items.map(([id, label, icon]) => `<button class="nav-item ${state.nav === id ? "active" : ""}" data-nav="${id}"><span class="nav-icon">${icon}</span><span>${h(label)}</span>${id === "updates" && state.announcements.length ? `<span class="nav-count">${state.announcements.length}</span>` : ""}</button>`).join("")}</nav>
+    <nav class="side-nav">${items.map(([id, label, icon]) => `<button class="nav-item ${state.nav === id ? "active" : ""}" data-nav="${id}"><span class="nav-icon" ${["chat", "home", "learning", "updates", "support"].includes(id) ? "aria-hidden=\"true\"" : ""}>${id === "updates" ? `<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.18%20PM%20(2).jpeg" alt="">` : id === "support" ? `<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.18%20PM.jpeg" alt="">` : id === "chat" ? `<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.18%20PM%20(3).jpeg" alt="">` : id === "learning" ? `<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.19%20PM.jpeg" alt="">` : id === "home" ? `<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.19%20PM%20(3).jpeg" alt="">` : icon}</span><span>${h(label)}</span>${id === "updates" && announcementCount ? `<span class="nav-count">${announcementCount}</span>` : ""}</button>`).join("")}</nav>
     <div class="sidebar-bottom"><div class="side-promo"><div class="promo-orb">✦</div><strong>مستقبلك يبدأ هنا</strong><span>خطوة صغيرة كل يوم تصنع فرقاً كبيراً.</span></div>
     ${state.installPrompt ? `<button class="install-link" data-action="install">▣ ثبّت التطبيق</button>` : ""}
     <button class="profile-mini" data-action="profile"><span class="avatar">${h(displayName().slice(0, 1))}</span><span class="mini-name"><b>${h(displayName())}</b><small>${state.admin ? "مشرف المنصة" : h(state.profile?.studentCode || "طالب")}</small></span><span>⌄</span></button></div></aside>`;
@@ -1637,7 +1948,7 @@ function shell(content) {
   }[state.nav] || "الرئيسية";
   return `<div class="app-shell">${sidebar()}<main class="main-area">
     <header class="topbar"><div class="breadcrumb"><span>AL BAYAN</span><span>←</span><b>${h(navLabel)}</b></div>
-    <div class="top-actions">${state.installPrompt ? `<button class="button button-outline install-top" data-action="install">▣ تثبيت التطبيق</button>` : ""}<button class="icon-button" title="العودة للصفحة السابقة" data-action="back-page">↩</button><button class="profile-top" data-action="profile"><span class="avatar small">${h(displayName().slice(0, 1))}</span><span>${h(displayName().split(" ")[0])}</span></button></div></header>
+    <div class="top-actions">${state.installPrompt ? `<button class="button button-outline install-top" data-action="install">▣ تثبيت التطبيق</button>` : ""}<button class="icon-button" title="العودة للصفحة السابقة" data-action="back-page">↩</button><button class="profile-top" data-action="profile"><span class="avatar small"><img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.06.26%20PM.jpeg" alt=""></span><span>${h(displayName().split(" ")[0])}</span></button></div></header>
     ${state.error || state.notice ? `<div class="toast ${state.error ? "toast-error" : ""}" role="status"><span>${h(state.error || state.notice)}</span><button data-action="dismiss">×</button></div>` : ""}
     <div class="page-content">${content}</div>
   </main></div>${modalView()}`;
@@ -1678,12 +1989,32 @@ function pageView() {
 }
 
 function statCard(icon, label, value, note, tint) {
-  return `<article class="stat-card ${tint}"><div class="stat-top"><span class="stat-icon">${icon}</span><span class="stat-spark">↗</span></div><div class="stat-value">${h(value)}</div><div class="stat-label">${h(label)}</div><div class="stat-note">${h(note)}</div></article>`;
+  return `<article class="stat-card ${tint}"><div class="stat-top"><span class="stat-icon" aria-hidden="true">${icon}</span><span class="stat-spark">↗</span></div><div class="stat-value">${h(value)}</div><div class="stat-label">${h(label)}</div><div class="stat-note">${h(note)}</div></article>`;
 }
 
 function courseCard(course, index) {
   const color = ["course-cyan", "course-purple", "course-blue"][index % 3];
-  return `<button class="course-card ${color}" data-course="${h(course.id)}"><div class="course-card-top"><span class="course-icon">▤</span><span class="course-arrow">←</span></div><div class="course-card-copy"><span>${h(courseFilterLabel(course.grade))} · ${h(courseFilterLabel(course.track))}</span><h3>${h(course.title)}</h3><p>${h(course.description || "محتوى تعليمي منظم حسب الفصول والدروس.")}</p></div><div class="course-card-bottom"><span>ابدأ التعلّم</span><span class="course-dots">•••</span></div></button>`;
+  return `<button class="course-card ${color}" data-course="${h(course.id)}"><div class="course-card-top"><span class="course-icon" aria-hidden="true"><img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.19%20PM.jpeg" alt=""></span><span class="course-arrow">←</span></div><div class="course-card-copy"><span>${h(courseFilterLabel(course.grade))} · ${h(courseFilterLabel(course.track))}</span><h3>${h(course.title)}</h3><p>${h(course.description || "محتوى تعليمي منظم حسب الفصول والدروس.")}</p></div><div class="course-card-bottom"><span>ابدأ التعلّم</span><span class="course-dots">•••</span></div></button>`;
+}
+
+function skeletonBlock(className = "") {
+  return `<span class="skeleton-block ${className}"></span>`;
+}
+
+function skeletonCourseCard() {
+  return `<div class="skeleton-card skeleton-course-card" aria-hidden="true"><div class="skeleton-course-top">${skeletonBlock("skeleton-image")} ${skeletonBlock("skeleton-arrow")}</div><div class="skeleton-course-copy">${skeletonBlock("skeleton-line skeleton-line-short")}${skeletonBlock("skeleton-line skeleton-line-title")}${skeletonBlock("skeleton-line skeleton-line-medium")}${skeletonBlock("skeleton-line skeleton-line-wide")}</div><div class="skeleton-course-bottom">${skeletonBlock("skeleton-line skeleton-line-short")}${skeletonBlock("skeleton-line skeleton-line-dot")}</div></div>`;
+}
+
+function skeletonAnnouncementPreview() {
+  return `<div class="dashboard-announcement-skeleton" role="status" aria-label="جارٍ تحميل الإعلانات"><span class="skeleton-block skeleton-image"></span><div class="skeleton-announcement-copy">${skeletonBlock("skeleton-line skeleton-line-title")}${skeletonBlock("skeleton-line skeleton-line-wide")}${skeletonBlock("skeleton-line skeleton-line-medium")}</div></div>`;
+}
+
+function skeletonAnnouncementCard() {
+  return `<div class="skeleton-card skeleton-announcement-card" aria-hidden="true"><span class="skeleton-block skeleton-image"></span><div class="skeleton-announcement-copy">${skeletonBlock("skeleton-line skeleton-line-short")}${skeletonBlock("skeleton-line skeleton-line-title")}${skeletonBlock("skeleton-line skeleton-line-wide")}${skeletonBlock("skeleton-line skeleton-line-medium")}</div></div>`;
+}
+
+function skeletonPlatformCard() {
+  return `<div class="skeleton-card skeleton-platform-card" aria-hidden="true">${skeletonBlock("skeleton-image")}${skeletonBlock("skeleton-line skeleton-line-title")}${skeletonBlock("skeleton-line skeleton-line-wide")}${skeletonBlock("skeleton-line skeleton-line-medium")}${skeletonBlock("skeleton-platform-action")}</div>`;
 }
 
 function emptyState(icon, title, body, action = "") {
@@ -1729,20 +2060,30 @@ function dashboardView() {
     ? state.announcementSlideIndex % announcements.length
     : 0;
   const currentAnnouncement = announcements[announcementIndex];
-  const courseCountValue = state.admin ? (state.courses.length || 0) : learnCatalogCount();
+  const availableExamCount = state.availableExamCount;
   const studentCrowdValue = studentCommunityCount();
   const studentCrowdDisplay = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 }).format(studentCrowdValue);
+  const coursePreview = state.coursesLoading
+    ? `<div class="course-mini-grid" role="status" aria-label="جارٍ تحميل المنصات الدراسية" aria-busy="true">${skeletonCourseCard()}${skeletonCourseCard()}</div>`
+    : preview.length
+      ? `<div class="course-mini-grid">${preview.map(courseCard).join("")}</div>`
+      : emptyState("▤", "لسه مفيش منصات", "سيظهر محتوى صفك هنا بمجرد إضافته من المشرف.");
+  const announcementPreview = state.announcementsLoading
+    ? skeletonAnnouncementPreview()
+    : currentAnnouncement
+      ? `<article class="dashboard-announcement" aria-live="polite" aria-atomic="true"><span class="announcement-symbol" aria-hidden="true"><img src="./logo.jpeg?v=21" alt=""></span><div class="dashboard-announcement-copy"><h3>${h(currentAnnouncement.title)}</h3><p>${h(currentAnnouncement.body)}</p><small>${h(timestampText(currentAnnouncement.createdAt))}</small></div></article><div class="announcement-dots" aria-hidden="true">${announcements.map((_, index) => `<span class="${index === announcementIndex ? "active" : ""}"></span>`).join("")}</div>`
+      : emptyState("▧", "لا توجد إعلانات حالياً", "ستظهر هنا أحدث إعلانات المشرف.");
   return `<div class="dashboard-page"><div class="welcome-banner"><div class="welcome-content"><span class="eyebrow"><span class="online-dot"></span> منصتك التعليمية في مكان واحد</span>
     <h1>${state.admin ? "أهلاً بك في لوحة الإشراف" : `أهلاً يا ${h(firstName)}،<br>جاهز لخطوتك الجاية؟`}</h1>
     <p>${state.admin ? "أدر المحتوى وتابع الطلاب من مكان واحد." : "اختار درس النهاردة وخلي هدفك أقرب."}</p>
     ${state.admin ? "" : `<button class="button button-light" data-nav="learning">ابدأ التعلّم ←</button>`}</div>
     <div class="welcome-art" aria-hidden="true"><div class="art-ring ring-a"></div><div class="art-ring ring-b"></div><div class="art-book">▤</div><div class="art-star star-a">✦</div><div class="art-star star-b">✧</div><div class="art-dot"></div></div><div class="banner-grain"></div></div>
-    <div class="stat-grid">${statCard("▤", "الامتحانات المتاحة", String(courseCountValue).padStart(2, "0"), state.admin ? "في مكتبة المحتوى" : "متاحة للطلاب", "cyan")}${statCard("▧", "الامتحانات المكتملة", String(state.announcements.length).padStart(2, "0"), "من فريق الإشراف", "purple")}${statCard("◌", state.admin ? "أجهزة المشرف النشطة" : "طلاب مجتمعنا", state.admin ? String(state.adminDeviceCount) : studentCrowdDisplay, state.admin ? "بلا حد أقصى" : "في AL BAYAN", "blue")}</div>
+    <div class="stat-grid">${statCard('<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.19%20PM.jpeg" alt="">', "الامتحانات المتاحة", String(availableExamCount).padStart(2, "0"), state.admin ? "في مكتبة المحتوى" : "متاحة للطلاب", "cyan")}${statCard('<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.19%20PM%20(2).jpeg" alt="">', "الامتحانات المكتملة", String(state.completedExamCount).padStart(2, "0"), state.admin ? "محلولة من الطلاب" : "أكملتها", "purple")}${statCard('<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.18%20PM%20(3).jpeg" alt="">', state.admin ? "أجهزة المشرف النشطة" : "طلاب مجتمعنا", state.admin ? String(state.adminDeviceCount) : studentCrowdDisplay, state.admin ? "بلا حد أقصى" : "في AL BAYAN", "blue")}</div>
     ${state.admin ? "" : `${state.warnings.length ? `<section class="panel warning-panel"><div class="panel-heading"><div><span class="eyebrow">تنبيه من الإشراف</span><h2>ملاحظات على حسابك</h2></div></div>${state.warnings.map((warning) => `<article class="warning-row"><b>${h(warning.body)}</b><small>${h(timestampText(warning.createdAt, true))}</small></article>`).join("")}</section>` : ""}
     <div class="dashboard-columns"><section class="panel learning-panel"><div class="panel-heading"><div><span class="eyebrow">مساحة التعلّم</span><h2>منصاتك الدراسية</h2></div><button class="text-button" data-nav="learning">عرض الكل ←</button></div>
-    ${preview.length ? `<div class="course-mini-grid">${preview.map(courseCard).join("")}</div>` : emptyState("▤", "لسه مفيش منصات", "سيظهر محتوى صفك هنا بمجرد إضافته من المشرف.")}</section>
-    <section class="panel announcement-carousel"><div class="panel-heading"><div><span class="eyebrow">من فريق AL BAYAN</span><h2>إعلانات المشرف</h2></div>${announcements.length ? `<span class="pill">${announcementIndex + 1} من ${announcements.length}</span>` : ""}</div>
-      ${currentAnnouncement ? `<article class="dashboard-announcement" aria-live="polite" aria-atomic="true"><span class="announcement-symbol" aria-hidden="true">▧</span><div class="dashboard-announcement-copy"><h3>${h(currentAnnouncement.title)}</h3><p>${h(currentAnnouncement.body)}</p><small>${h(timestampText(currentAnnouncement.createdAt))}</small></div></article><div class="announcement-dots" aria-hidden="true">${announcements.map((_, index) => `<span class="${index === announcementIndex ? "active" : ""}"></span>`).join("")}</div>` : emptyState("▧", "لا توجد إعلانات حالياً", "ستظهر هنا أحدث إعلانات المشرف.")}</section></div>`}
+    ${coursePreview}</section>
+    <section class="panel announcement-carousel"><div class="panel-heading"><div><span class="eyebrow">من فريق AL BAYAN</span><h2>إعلانات المشرف</h2></div></div>
+      ${announcementPreview}</section></div>`}
     ${state.installPrompt ? `<div class="install-banner"><span>▣</span><div><b>خلّي AL BAYAN أقرب ليك</b><span>ثبّت المنصة على جهازك وافتحها بسهولة.</span></div><button class="button button-light" data-action="install">تثبيت ←</button></div>` : ""}${state.installed ? `<div class="installed-note">✓ تم تثبيت AL BAYAN على جهازك.</div>` : ""}
   </div>`;
 }
@@ -1794,17 +2135,27 @@ function learningView() {
     const managedGroups = groups.filter((chapter) => !chapter.isLegacy);
     return `<div class="learning-page"><div class="learning-breadcrumb"><button class="text-button" data-action="back-courses">كل المنصات</button> ← <b>${h(state.selectedCourse.title)}</b></div>
       <div class="page-title-row course-title-row"><div><span class="eyebrow">${h(courseFilterLabel(state.selectedCourse.grade))} · ${h(courseFilterLabel(state.selectedCourse.track))}</span><h1>${h(state.selectedCourse.title)}</h1><p>${h(state.selectedCourse.description || "اختار الفصل أو المحتوى اللي حابب تراجعه.")}</p></div>${state.admin ? `<div class="course-title-actions"><button class="button button-outline" data-action="edit-course">تعديل المنصة</button><button class="button button-outline course-delete-button" data-action="delete-course" ${state.busy ? "disabled" : ""}>حذف المنصة</button><button class="button button-primary" data-action="add-chapter">＋ إضافة فصل</button></div>` : ""}</div>
-      ${groups.length ? `<div class="chapter-list">${groups.map((chapter, chapterIndex) => `<section class="chapter-card"><div class="chapter-title"><span class="chapter-index">${chapter.type === "exam" ? "E" : String(chapter.number || chapterIndex + 1).padStart(2, "0")}</span><div><span class="eyebrow">${chapter.type === "exam" ? "امتحانات" : `الفصل ${chapter.number || chapterIndex + 1}`}</span><h2>${h(chapter.title)}</h2></div><span class="chapter-count">${chapter.lessons.length} محتوى</span>${state.admin && !chapter.isLegacy ? `<button class="text-button" data-action="move-chapter-up" data-chapter="${h(chapter.id)}" ${managedGroups.findIndex((item) => item.id === chapter.id) === 0 || state.busy ? "disabled" : ""}>↑</button><button class="text-button" data-action="move-chapter-down" data-chapter="${h(chapter.id)}" ${managedGroups.findIndex((item) => item.id === chapter.id) === managedGroups.length - 1 || state.busy ? "disabled" : ""}>↓</button><button class="text-button chapter-edit" data-action="edit-chapter" data-chapter="${h(chapter.id)}">تعديل الفصل</button><button class="text-button danger" data-action="delete-chapter" data-chapter="${h(chapter.id)}">حذف الفصل</button>` : ""}</div><div class="chapter-lessons">${chapter.lessons.map((lesson, index) => `<div class="lesson-row-wrap"><button class="lesson-row" data-lesson="${h(lesson.id)}"><span class="lesson-index ${lesson.type === "exam" ? "exam-index" : ""}">${lesson.type === "exam" ? "▣" : String(index + 1).padStart(2, "0")}</span><span class="lesson-row-copy"><b>${h(lesson.title)}</b><small>${lesson.type === "exam" ? "امتحان ومراجعة" : `${lesson.entries?.length || 0} سؤال وإجابة`}</small></span><span>←</span></button>${state.admin ? `<div class="lesson-tools"><button class="text-button" data-action="move-lesson-up" data-lesson="${h(lesson.id)}" ${state.busy ? "disabled" : ""}>↑</button><button class="text-button" data-action="move-lesson-down" data-lesson="${h(lesson.id)}" ${state.busy ? "disabled" : ""}>↓</button><button class="text-button danger" data-action="edit-lesson" data-lesson="${h(lesson.id)}">تعديل</button><button class="text-button danger" data-action="delete-lesson" data-lesson="${h(lesson.id)}">حذف</button></div>` : ""}</div>`).join("")}${chapter.lessons.length ? "" : `<p class="chapter-empty">لا توجد دروس في هذا الفصل بعد.</p>`}${state.admin && !chapter.isLegacy ? `<button class="text-button chapter-add-lesson" data-action="add-lesson" data-chapter="${h(chapter.id)}">＋ إضافة درس أو امتحان لهذا الفصل</button>` : ""}</div></section>`).join("")}</div>` : emptyState("▤", "لم تُضف فصولاً بعد", "أنشئ فصول المنصة ثم أضف الدروس والامتحانات داخل كل فصل.", state.admin ? `<button class="button button-primary" data-action="add-chapter">＋ إضافة أول فصل</button>` : "")}</div>`;
+      ${groups.length ? `<div class="chapter-list">${groups.map((chapter, chapterIndex) => `<section class="chapter-card"><div class="chapter-title"><span class="chapter-index ${chapter.type === "exam" ? "exam-chapter-index" : ""}">${chapter.type === "exam" ? `<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.19%20PM.jpeg" alt="">` : String(chapter.number || chapterIndex + 1).padStart(2, "0")}</span><div><span class="eyebrow">${chapter.type === "exam" ? "امتحانات" : `الفصل ${chapter.number || chapterIndex + 1}`}</span><h2>${h(chapter.title)}</h2></div><span class="chapter-count">${chapter.lessons.length} محتوى</span>${state.admin && !chapter.isLegacy ? `<button class="text-button" data-action="move-chapter-up" data-chapter="${h(chapter.id)}" ${managedGroups.findIndex((item) => item.id === chapter.id) === 0 || state.busy ? "disabled" : ""}>↑</button><button class="text-button" data-action="move-chapter-down" data-chapter="${h(chapter.id)}" ${managedGroups.findIndex((item) => item.id === chapter.id) === managedGroups.length - 1 || state.busy ? "disabled" : ""}>↓</button><button class="text-button chapter-edit" data-action="edit-chapter" data-chapter="${h(chapter.id)}">تعديل الفصل</button><button class="text-button danger" data-action="delete-chapter" data-chapter="${h(chapter.id)}">حذف الفصل</button>` : ""}</div><div class="chapter-lessons">${chapter.lessons.map((lesson, index) => `<div class="lesson-row-wrap"><button class="lesson-row" data-lesson="${h(lesson.id)}"><span class="lesson-index ${lesson.type === "exam" ? "exam-index" : ""}">${lesson.type === "exam" ? `<img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.19%20PM%20%282%29.jpeg" alt="">` : String(index + 1).padStart(2, "0")}</span><span class="lesson-row-copy"><b>${h(lesson.title)}</b><small>${lesson.type === "exam" ? "امتحان ومراجعة" : `${lesson.entries?.length || 0} سؤال وإجابة`}</small></span><span>←</span></button>${state.admin ? `<div class="lesson-tools"><button class="text-button" data-action="move-lesson-up" data-lesson="${h(lesson.id)}" ${state.busy ? "disabled" : ""}>↑</button><button class="text-button" data-action="move-lesson-down" data-lesson="${h(lesson.id)}" ${state.busy ? "disabled" : ""}>↓</button><button class="text-button danger" data-action="edit-lesson" data-lesson="${h(lesson.id)}">تعديل</button><button class="text-button danger" data-action="delete-lesson" data-lesson="${h(lesson.id)}">حذف</button></div>` : ""}</div>`).join("")}${chapter.lessons.length ? "" : `<p class="chapter-empty">لا توجد دروس في هذا الفصل بعد.</p>`}${state.admin && !chapter.isLegacy ? `<button class="text-button chapter-add-lesson" data-action="add-lesson" data-chapter="${h(chapter.id)}">＋ إضافة درس أو امتحان لهذا الفصل</button>` : ""}</div></section>`).join("")}</div>` : emptyState("▤", "لم تُضف فصولاً بعد", "أنشئ فصول المنصة ثم أضف الدروس والامتحانات داخل كل فصل.", state.admin ? `<button class="button button-primary" data-action="add-chapter">＋ إضافة أول فصل</button>` : "")}</div>`;
   }
+  const courseCatalog = state.coursesLoading
+    ? `<div class="course-grid" role="status" aria-label="جارٍ تحميل المنصات الدراسية" aria-busy="true">${Array.from({ length: 3 }, skeletonCourseCard).join("")}</div>`
+    : state.courses.length
+      ? `<div class="course-grid">${state.courses.map(courseCard).join("")}</div>`
+      : emptyState("▤", state.admin ? "أضف أول منصة تعليمية" : "محتوى صفك قادم قريباً", state.admin ? "أنشئ منصة، ثم أضف الفصول والدروس والأسئلة." : "سيظهر المحتوى الذي يضيفه المشرف هنا.", state.admin ? `<button class="button button-primary" data-action="add-course">＋ إضافة منصة</button>` : "");
   return `<div class="learning-page"><div class="page-title-row"><div><span class="eyebrow">مكتبتك التعليمية</span><h1>اختار منصتك وابدأ</h1><p>محتوى مرتب حسب الصف والمسار الدراسي.</p></div>${state.admin ? `<button class="button button-primary" data-action="add-course">＋ إضافة منصة</button>` : ""}</div>
     ${state.admin ? "" : `<div class="filter-chips"><span class="filter-chip">⌂ ${h(state.profile.grade)}</span><span class="filter-chip">${h(state.profile.track)}</span></div>`}
-    ${state.courses.length ? `<div class="course-grid">${state.courses.map(courseCard).join("")}</div>` : emptyState("▤", state.admin ? "أضف أول منصة تعليمية" : "محتوى صفك قادم قريباً", state.admin ? "أنشئ منصة، ثم أضف الفصول والدروس والأسئلة." : "سيظهر المحتوى الذي يضيفه المشرف هنا.", state.admin ? `<button class="button button-primary" data-action="add-course">＋ إضافة منصة</button>` : "")}
+    ${courseCatalog}
   </div>`;
 }
 
 function platformsView() {
+  const platformsContent = state.platformsLoading
+    ? `<div class="external-platform-grid" role="status" aria-label="جارٍ تحميل المنصات" aria-busy="true">${Array.from({ length: 3 }, skeletonPlatformCard).join("")}</div>`
+    : state.platforms.length
+      ? `<div class="external-platform-grid">${state.platforms.map((platform, index) => `<article class="external-platform-card course-${["cyan", "purple", "blue"][index % 3]}"><span class="course-icon">↗</span><div class="external-platform-copy"><h2>${h(platform.title)}</h2><p>${h(platform.description || "")}</p></div><div class="external-platform-actions"><button class="button button-primary" data-platform-open="${h(platform.id)}">الانتقال إلى المنصة ←</button>${state.admin ? `<button class="button button-outline" data-action="edit-external-platform" data-platform="${h(platform.id)}">تعديل</button><button class="button button-outline external-platform-delete" data-action="delete-external-platform" data-platform="${h(platform.id)}" ${state.busy ? "disabled" : ""}>حذف</button>` : ""}</div></article>`).join("")}</div>`
+      : emptyState("↗", state.admin ? "أضف أول منصة" : "لا توجد منصات متاحة حالياً", state.admin ? "أضف اسم المنصة ووصفها ورابطها ليتمكن الطلاب من الدخول إليها." : "ستظهر هنا المنصات التي يضيفها المشرف.");
   return `<div class="learning-page"><div class="page-title-row"><div><span class="eyebrow">روابط تعليمية خارجية</span><h1>منصاتك</h1><p>${state.admin ? "أضف منصات الطلاب التعليمية وأدر بياناتها." : "انتقل مباشرة إلى منصتك التعليمية."}</p></div>${state.admin ? `<button class="button button-primary" data-action="add-external-platform">＋ إضافة منصة</button>` : ""}</div>
-    ${state.platforms.length ? `<div class="external-platform-grid">${state.platforms.map((platform, index) => `<article class="external-platform-card course-${["cyan", "purple", "blue"][index % 3]}"><span class="course-icon">↗</span><div class="external-platform-copy"><h2>${h(platform.title)}</h2><p>${h(platform.description || "")}</p></div><div class="external-platform-actions"><button class="button button-primary" data-platform-open="${h(platform.id)}">الانتقال إلى المنصة ←</button>${state.admin ? `<button class="button button-outline" data-action="edit-external-platform" data-platform="${h(platform.id)}">تعديل</button><button class="button button-outline external-platform-delete" data-action="delete-external-platform" data-platform="${h(platform.id)}" ${state.busy ? "disabled" : ""}>حذف</button>` : ""}</div></article>`).join("")}</div>` : emptyState("↗", state.admin ? "أضف أول منصة" : "لا توجد منصات متاحة حالياً", state.admin ? "أضف اسم المنصة ووصفها ورابطها ليتمكن الطلاب من الدخول إليها." : "ستظهر هنا المنصات التي يضيفها المشرف.")}
+    ${platformsContent}
   </div>`;
 }
 
@@ -1844,7 +2195,7 @@ function examLessonView(lesson) {
   const maxScore = questions.reduce((sum, question) =>
     sum + Number(question.choicePoints || 0) + Number(question.essayPoints || 0), 0);
   const heading = `<div class="learning-breadcrumb"><button class="text-button" data-action="back-lessons">${h(state.selectedCourse?.title || "")}</button> ← <b>${h(lesson.title)}</b>${state.admin ? `<button class="text-button" data-action="edit-lesson" data-lesson="${h(lesson.id)}">تعديل الامتحان</button>` : ""}</div>
-    <div class="lesson-heading exam-lesson-heading"><div class="lesson-symbol">▣</div><div><span class="eyebrow">امتحان</span><h1>${h(lesson.title)}</h1></div><span class="pill">${questions.length} سؤال · ${maxScore} درجة</span></div>`;
+    <div class="lesson-heading exam-lesson-heading"><div><span class="eyebrow">امتحان</span><h1>${h(lesson.title)}</h1></div><span class="pill">${questions.length} سؤال · ${maxScore} درجة</span></div>`;
   if (lesson.examVersion !== 1) {
     return `<div class="learning-page">${heading}<div class="exam-unavailable panel">${emptyState("▣", state.admin ? "الامتحان يحتاج إلى إعداد" : "الامتحان قيد الإعداد", state.admin ? "افتح التعديل لإضافة اختيارات أو أسئلة مقالية والإجابات النموذجية." : "سيصبح الامتحان متاحًا بعد أن يجهزه المشرف. لا تظهر الإجابات قبل تسليم الامتحان.", state.admin ? `<button class="button button-primary" data-action="edit-lesson" data-lesson="${h(lesson.id)}">إعداد الامتحان</button>` : "")}</div></div>`;
   }
@@ -1854,20 +2205,30 @@ function examLessonView(lesson) {
   if (state.examProgressLoading && !progress) {
     return `<div class="learning-page">${heading}<div class="panel"><p>جارٍ تحميل محاولاتك...</p></div></div>`;
   }
+  if (state.examTimedOut && attempt) {
+    return `<div class="exam-timeout-page"><section class="exam-timeout-completion"><img src="./photo%202/exam-time-expired.jpeg" alt="انتهى وقت الامتحان وتم تسليم الإجابات تلقائياً."><button class="button button-primary" data-nav="home">العودة إلى الصفحة الرئيسية</button></section></div>`;
+  }
   if (isStarted) {
+    const duration = examDurationMinutes(lesson);
+    const remaining = state.examStartedAt
+      ? Math.max(0, state.examStartedAt + duration * 60_000 - Date.now())
+      : duration * 60_000;
     return `<div class="learning-page">${heading}<p class="exam-note">المحاولة ${attemptsUsed + 1} من ${attemptLimit}. لا تظهر الإجابات الصحيحة إلا بعد التسليم.</p>
+      ${duration ? `<p class="exam-countdown" data-exam-countdown role="status" aria-live="polite">${examCountdownText(remaining)}</p>` : ""}
+      ${state.examTimedOut ? `<p class="exam-expired-note" role="alert">${state.busy ? "انتهى الوقت، جارٍ تسليم إجاباتك تلقائياً..." : h(state.error || "انتهى الوقت. تعذر التسليم تلقائياً؛ حاول إعادة إرسال إجاباتك.")}</p>` : ""}
       <form class="exam-attempt-form" data-form="exam-attempt" data-lesson="${h(lesson.id)}">
         ${questions.map((question, index) => `<article class="exam-question-card panel"><span class="exam-question-number">السؤال ${index + 1}</span><h2>${h(question.prompt)}</h2>
-          ${question.options?.length ? `<fieldset class="exam-choice-list"><legend>اختر الإجابة الصحيحة</legend>${question.options.map((option, optionIndex) => `<label class="exam-choice-option"><input type="radio" name="exam-choice-${h(question.id)}" value="${optionIndex}"><span>${h(option)}</span></label>`).join("")}</fieldset>` : ""}
-          ${question.essayPoints > 0 ? `<label class="exam-answer-label">${h(question.essayPrompt || question.prompt)}<textarea name="exam-essay-${h(question.id)}" rows="5" maxlength="2000" placeholder="اكتب إجابتك هنا..."></textarea></label>` : ""}
+          ${question.options?.length ? `<fieldset class="exam-choice-list"><legend>اختر الإجابة الصحيحة</legend>${question.options.map((option, optionIndex) => `<label class="exam-choice-option"><input type="radio" name="exam-choice-${h(question.id)}" value="${optionIndex}" ${String(state.examAnswerDraft[`exam-choice-${question.id}`] ?? "") === String(optionIndex) ? "checked" : ""}><span>${h(option)}</span></label>`).join("")}</fieldset>` : ""}
+          ${question.essayPoints > 0 ? `<label class="exam-answer-label">${h(question.essayPrompt || question.prompt)}<textarea name="exam-essay-${h(question.id)}" rows="5" maxlength="2000" placeholder="اكتب إجابتك هنا...">${h(state.examAnswerDraft[`exam-essay-${question.id}`] || "")}</textarea></label>` : ""}
         </article>`).join("")}
-        <button class="button button-primary exam-submit-button" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ تسليم الامتحان..." : "تسليم الامتحان"}</button>
+        <button class="button button-primary exam-submit-button" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ تسليم الامتحان..." : state.examTimedOut ? "إعادة محاولة تسليم الإجابات" : "تسليم الامتحان"}</button>
       </form></div>`;
   }
   return `<div class="learning-page">${heading}
     ${attempt ? examResultView(attempt) : ""}
-    <section class="exam-start-card panel"><div><span class="eyebrow">محاولات الامتحان</span><h2>${attempt ? "هل تريد بدء محاولة جديدة؟" : "ابدأ الامتحان عندما تكون مستعدًا"}</h2><p>استخدمت ${attemptsUsed} من ${attemptLimit} محاولة. بعد التسليم سيصحح الاختيار تلقائيًا، وتُعرض النتيجة الأولية فورًا.</p></div>
-      ${hasAttemptsLeft ? `<button class="button button-primary" data-action="start-exam">ابدأ المحاولة ${attemptsUsed + 1} ←</button>` : `<span class="pill">اكتملت المحاولات المسموحة</span>`}
+    <div class="exam-rules-visual"><img src="./photo%202/exam-rules.jpeg" alt="قواعد الامتحان: استعد وركّز، اعتمد على نفسك، والامتحان يساعدك على تقييم مستواك."></div>
+    <section class="exam-start-card panel"><div><span class="eyebrow">محاولات الامتحان</span><h2>${attempt ? "هل تريد بدء محاولة جديدة؟" : "ابدأ الامتحان عندما تكون مستعدًا"}</h2><p>استخدمت ${attemptsUsed} من ${attemptLimit} محاولة. ${examDurationMinutes(lesson) ? `مدة الامتحان ${examDurationMinutes(lesson)} دقيقة.` : "وقت الامتحان مفتوح."} بعد التسليم سيصحح الاختيار تلقائيًا، وتُعرض النتيجة الأولية فورًا.</p></div>
+      ${hasAttemptsLeft ? `<button class="button button-primary" data-action="start-exam">${attemptLimit === 1 ? "ابدأ الامتحان" : `ابدأ المحاولة رقم ${attemptsUsed + 1}`} ←</button>` : `<span class="pill">اكتملت المحاولات المسموحة</span>`}
     </section></div>`;
 }
 
@@ -1913,7 +2274,7 @@ function chatView(support) {
   const backButton = support && state.admin
     ? `<button class="button button-outline" data-action="back-support-inbox">← صندوق الوارد</button>` : "";
   const groupChatStatus = support ? "" : state.groupChatLocked
-    ? `<div class="support-status">${state.admin ? "الشات مغلق أمام الطلاب؛ يمكنك إرسال الرسائل." : "الشات مغلق حالياً. يمكنك قراءة الرسائل، والكتابة متاحة للمشرف فقط."}</div>`
+    ? `<div class="support-status">${state.admin ? "الشات مغلق أمام الطلاب؛ يمكنك إرسال الرسائل." : "الكتابة في الشات العام متاحة للمشرف فقط."}</div>`
     : "";
   const groupChatToggle = !support && state.admin
     ? `<button class="button button-outline" data-action="toggle-group-chat">${state.groupChatLocked ? "فتح الشات للطلاب" : "إغلاق الشات للطلاب"}</button>`
@@ -1922,7 +2283,7 @@ function chatView(support) {
     ? (state.admin ? "محادثة خاصة دائمة بينك وبين الطالب." : "محادثتك خاصة ومحفوظة كسجل دائم بينك وبين المشرف.")
     : "تواصل مع زملائك في مساحة واحدة. تُحذف رسائل الشات العام بعد 24 ساعة.";
   return `<section class="chat-page ${support ? "support-chat" : "student-chat"}"><div class="page-title-row"><div><span class="eyebrow">مساحة التواصل</span><h1>${h(title)}</h1><p>${description}</p></div><div class="chat-page-actions">${backButton}${groupChatToggle}<span class="privacy-badge">♢ ${support ? "سجل خاص محفوظ" : state.groupChatLocked ? "المشرف فقط يكتب" : "رسائل مؤقتة"}</span></div></div>
-    <div class="chat-card"><div class="chat-head"><div class="chat-head-icon">◌</div><div><b>${h(title)}</b><small>${support ? "سجل المحادثة محفوظ للطرفين" : "تُحذف رسائل الشات العام بعد 24 ساعة"}</small></div><span class="online-dot"></span></div>
+    <div class="chat-card"><div class="chat-head"><div class="chat-head-icon" aria-hidden="true"><img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.00.18%20PM.jpeg" alt=""></div><div><b>${h(title)}</b><small>${support ? "سجل المحادثة محفوظ للطرفين" : "تُحذف رسائل الشات العام بعد 24 ساعة"}</small></div><span class="online-dot"></span></div>
     ${supportNotice}
     ${groupChatStatus}
     <div class="chat-stream" aria-label="رسائل المحادثة">${state.chatMessages.length ? state.chatMessages.map((message) => {
@@ -1936,7 +2297,7 @@ function chatView(support) {
         : message.kind === "admin" ? "مشرف AL BAYAN" : message.senderName;
       return `<div class="chat-message ${messageClass}" data-chat-message="${h(message.id)}"><div class="message-meta"><b>${h(senderName)}</b><small>${h(timestampText(message.createdAt, true))}</small></div><p>${h(message.text)}</p>${state.admin && !support && message.kind !== "system" ? `<button class="message-delete" data-delete-message="${h(message.id)}">×</button>` : ""}</div>`;
     }).join("") : emptyState("◌", "ابدأ المحادثة", "اكتب أول رسالة وابدأ التواصل.")}</div>
-    <form class="chat-composer" data-form="chat"><input name="text" value="${h(state.chatText)}" placeholder="${!support && state.groupChatLocked && !state.admin ? "الشات مغلق — المشرف فقط يمكنه الكتابة" : ended && state.supportDraftOpen ? "اكتب رسالتك لبدء دردشة جديدة..." : "اكتب رسالتك هنا..."}" maxlength="2000" ${!canSend ? "disabled" : ""}><button class="send-button" ${state.busy || !canSend ? "disabled" : ""} aria-label="إرسال الرسالة">➤</button></form></div></section>`;
+    <form class="chat-composer" data-form="chat"><input name="text" value="${h(state.chatText)}" placeholder="${!support && state.groupChatLocked && !state.admin ? "الشات مغلق — المشرف فقط يمكنه الكتابة" : ended && state.supportDraftOpen ? "اكتب رسالتك لبدء دردشة جديدة..." : "اكتب رسالتك هنا..."}" maxlength="2000" ${!canSend ? "disabled" : ""}><button class="send-button" ${state.busy || !canSend ? "disabled" : ""} aria-label="إرسال الرسالة"><span class="send-arrow" aria-hidden="true">➤</span></button></form></div></section>`;
 }
 
 function supportInboxView() {
@@ -1953,9 +2314,17 @@ function supportInboxView() {
 }
 
 function announcementsView() {
+  const contactMessage = encodeURIComponent("أهلاً، تواصلت معاك من خلال منصة مؤمن مصطفى العربية بخصوص إنشاء موقع إلكتروني.");
+  const whatsappUrl = `https://wa.me/201557460749?text=${contactMessage}`;
+  const announcementsContent = state.announcementsLoading
+    ? `<div class="announcement-list full-list" role="status" aria-label="جارٍ تحميل الإعلانات" aria-busy="true">${Array.from({ length: 3 }, skeletonAnnouncementCard).join("")}</div>`
+    : state.announcements.length
+      ? `<div class="announcement-list full-list">${state.announcements.map((announcement) => `<article class="announcement-card"><span class="announcement-symbol" aria-hidden="true"><img src="./logo.jpeg?v=21" alt=""></span><div class="announcement-card-copy"><div class="announcement-meta"><span>${state.admin && announcement.hidden ? "مخفي عن الطلاب" : "رسالة من المشرف"}</span><small>${h(timestampText(announcement.createdAt))}</small></div><h2>${h(announcement.title)}</h2><p>${h(announcement.body)}</p></div>${state.admin ? `<button class="text-button" data-action="toggle-announcement" data-announcement="${h(announcement.id)}">${announcement.hidden ? "إظهار للطلاب" : "إخفاء عن الطلاب"}</button>` : `<span class="announcement-read">✓✓ تمت القراءة</span>`}</article>`).join("")}</div>`
+      : emptyState("▧", "لا توجد رسائل حالياً", "ستظهر هنا إعلانات المشرف الجديدة.");
   return `<div class="announcements-page"><div class="page-title-row"><div><span class="eyebrow">من فريق AL BAYAN</span><h1>الإعلانات والرسائل</h1><p>آخر الأخبار والتنبيهات المهمة للطلاب.</p></div><span class="privacy-badge">▧ ${state.announcements.length} رسالة</span></div>
     ${state.admin ? `<form class="panel announcement-form" data-form="announcement"><h2>إرسال إعلان جديد</h2><div class="form-row"><input name="title" required placeholder="عنوان الإعلان"><button class="button button-primary">إرسال للجميع →</button></div><textarea name="body" required rows="3" placeholder="اكتب رسالتك للطلاب..."></textarea></form>` : ""}
-    ${state.announcements.length ? `<div class="announcement-list full-list">${state.announcements.map((announcement) => `<article class="announcement-card"><span class="announcement-symbol">▧</span><div class="announcement-card-copy"><div class="announcement-meta"><span>${state.admin && announcement.hidden ? "مخفي عن الطلاب" : "رسالة من المشرف"}</span><small>${h(timestampText(announcement.createdAt))}</small></div><h2>${h(announcement.title)}</h2><p>${h(announcement.body)}</p></div>${state.admin ? `<button class="text-button" data-action="toggle-announcement" data-announcement="${h(announcement.id)}">${announcement.hidden ? "إظهار للطلاب" : "إخفاء عن الطلاب"}</button>` : `<span class="announcement-read">✓✓ تمت القراءة</span>`}</article>`).join("")}</div>` : emptyState("▧", "لا توجد رسائل حالياً", "ستظهر هنا إعلانات المشرف الجديدة.")}</div>`;
+    ${announcementsContent}
+    <footer class="announcement-credit"><span class="announcement-credit-label" dir="ltr">DESIGNED BY <strong>AF</strong></span><a class="announcement-credit-link" href="${h(whatsappUrl)}" target="_blank" rel="noopener noreferrer" dir="ltr" aria-label="تواصل عبر واتساب على الرقم 01557460749"><span aria-hidden="true">↗</span> 01557460749</a></footer></div>`;
 }
 
 function adminView() {
@@ -2020,6 +2389,19 @@ function maybeShowShareReturnConfirmation() {
 
 function modalView() {
   if (!state.modal) return "";
+  if (state.modal === "exam-submit-confirmation") {
+    const lesson = state.selectedLesson;
+    if (!lesson || state.admin || lesson.id !== state.examStartedLessonId) return "";
+    return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card exam-confirmation-modal exam-submit-confirmation-modal" role="dialog" aria-modal="true" aria-labelledby="exam-submit-confirmation-title"><div class="modal-heading"><h2 id="exam-submit-confirmation-title">تأكيد تسليم الامتحان</h2><button type="button" class="icon-button" data-action="close-modal" aria-label="إغلاق">×</button></div><img class="exam-confirmation-image" src="./photo%202/exam-submit.jpeg" alt="راجع جميع إجاباتك وتأكد من اتصال الإنترنت قبل التسليم."><p class="exam-confirmation-message">بعد التأكيد لن تستطيع تعديل إجابات هذه المحاولة. هل تريد تسليم الامتحان الآن؟</p><div class="exam-confirmation-actions"><button type="button" class="button button-outline" data-action="close-modal">مراجعة الإجابات</button><button type="button" class="button button-primary" data-action="confirm-submit-exam">تأكيد تسليم الامتحان ←</button></div></section></div>`;
+  }
+  if (state.modal === "exam-start-confirmation") {
+    const lesson = state.selectedLesson;
+    if (!lesson || state.admin || lesson.type !== "exam" || lesson.examVersion !== 1) return "";
+    return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card exam-confirmation-modal" role="dialog" aria-modal="true" aria-labelledby="exam-confirmation-title"><div class="modal-heading"><h2 id="exam-confirmation-title">قبل ما تبدأ حل الامتحان</h2><button type="button" class="icon-button" data-action="close-modal" aria-label="إغلاق">×</button></div><img class="exam-confirmation-image" src="./photo%202/exam-confirmation.jpeg" alt="تأكد من اتصال الإنترنت وهاتفك قبل بدء الامتحان."><p class="exam-confirmation-message">تأكد من اتصال الإنترنت وثبات هاتفك قبل البدء. هل أنت مستعد؟</p><div class="exam-confirmation-actions"><button type="button" class="button button-outline" data-action="close-modal">إلغاء</button><button type="button" class="button button-primary" data-action="confirm-start-exam">تأكيد وابدأ المحاولة ←</button></div></section></div>`;
+  }
+  if (state.modal === "logout-confirmation") {
+    return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card logout-confirmation-modal" role="dialog" aria-modal="true" aria-labelledby="logout-confirmation-title"><div class="modal-heading"><h2 id="logout-confirmation-title">تأكيد تسجيل الخروج</h2><button type="button" class="icon-button" data-action="close-modal" aria-label="إغلاق" ${state.busy ? "disabled" : ""}>×</button></div><div class="logout-confirmation-icon" aria-hidden="true"><img src="./photo%202/WhatsApp%20Image%202027-01-02%20at%203.06.26%20PM.jpeg" alt=""></div><p class="logout-confirmation-message">هل أنت متأكد أنك تريد تسجيل الخروج؟</p>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<div class="exam-confirmation-actions"><button type="button" class="button button-primary" data-action="confirm-logout" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ تسجيل الخروج..." : "نعم، تسجيل الخروج"}</button><button type="button" class="button button-outline" data-action="close-modal" ${state.busy ? "disabled" : ""}>لا، البقاء</button></div></section></div>`;
+  }
   if (state.modal === "parent-code-login") {
     return `<div class="modal-backdrop" data-action="backdrop"><section class="modal-card"><div class="modal-heading"><h2>دخول ولي الأمر بالكود الرقمي</h2><button class="icon-button" data-action="close-modal" ${state.busy ? "disabled" : ""}>×</button></div><p class="muted">أدخل كود الطالب نفسه لمتابعة امتحاناته ودرجاته.</p><form class="form-grid" data-form="parent-code-login"><label>كود الطالب<input name="loginCode" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9٠-٩۰-۹]{8}|[0-9٠-٩۰-۹]{14}" maxlength="14" required dir="ltr" placeholder="••••••••"></label>${state.error ? `<div class="inline-error">${h(state.error)}</div>` : ""}<button class="button button-primary" ${state.busy ? "disabled" : ""}>${state.busy ? "جارٍ تحميل بيانات الطالب..." : "عرض تقدّم الطالب ←"}</button></form></section></div>`;
   }
@@ -2099,6 +2481,7 @@ function modalView() {
       <div data-lesson-standard-fields ${typeValue === "lesson" ? "" : "hidden"}><div class="question-fields">${Array.from({ length: inputCount }, (_, index) => questionFields(index, entries[index]?.question || "", entries[index]?.answer || "")).join("")}</div>
       <button type="button" class="text-button" data-action="add-question" ${inputCount >= MAX_LESSON_QUESTIONS || state.busy ? "disabled" : ""}>＋ إضافة سؤال</button></div>
       <div class="exam-builder-fields" data-exam-builder-fields ${typeValue === "exam" ? "" : "hidden"}>
+        <label>مدة الامتحان بالدقائق<input type="number" name="examDurationMinutes" min="0" max="1440" step="1" value="${h(lesson?.timeLimitMinutes || 0)}" required><small class="muted">اكتب 0 لوقت مفتوح بدون مؤقت.</small></label>
         <label>عدد المحاولات المسموح بها<input type="number" name="examAttemptLimit" min="1" max="100" step="1" value="${h(lesson?.attemptLimit || 1)}" required></label>
         <div class="exam-question-list" data-exam-question-list>${Array.from({ length: examQuestionCount }, (_, index) => examQuestionFields(
           index,
@@ -2303,11 +2686,15 @@ function examQuestionsFromForm(data) {
   if (!Number.isInteger(attemptLimit) || attemptLimit < 1 || attemptLimit > 100) {
     throw new Error("حدد عدد محاولات من 1 إلى 100.");
   }
+  const timeLimitMinutes = Number(data.examDurationMinutes);
+  if (!Number.isInteger(timeLimitMinutes) || timeLimitMinutes < 0 || timeLimitMinutes > 1440) {
+    throw new Error("حدد مدة الامتحان من 0 إلى 1440 دقيقة. اكتب 0 للوقت المفتوح.");
+  }
   if (!choiceCount && !essayCount) throw new Error("أضف نوع سؤال صحيحاً.");
   if (new TextEncoder().encode(JSON.stringify({ questions, answerKeys })).length > 350000) {
     throw new Error("حجم محتوى الامتحان كبير. اختصر الأسئلة أو الإجابات النموذجية.");
   }
-  return { questions, answerKeys, attemptLimit };
+  return { questions, answerKeys, attemptLimit, timeLimitMinutes };
 }
 
 function lessonEntriesFromForm(data) {
@@ -2341,6 +2728,20 @@ async function handleSubmit(event) {
   if (!form) return;
   event.preventDefault();
   if (state.busy && ["email-link-send", "email-link-complete", "parent-code-login", "course", "chapter", "lesson", "external-platform", "exam-attempt", "grade-essay"].includes(form.dataset.form)) return;
+  if (form.dataset.form === "exam-attempt") {
+    state.examAnswerDraft = currentFormData(form);
+    saveExamSession();
+  }
+  if (form.dataset.form === "exam-attempt" && !state.examSubmitConfirmed && !state.examTimedOut) {
+    state.modal = "exam-submit-confirmation";
+    state.error = "";
+    render();
+    return;
+  }
+  if (form.dataset.form === "exam-attempt") {
+    state.examSubmitConfirmed = false;
+    state.examSubmissionStartedAt = Date.now();
+  }
   const data = currentFormData(form);
   state.busy = true;
   state.error = "";
@@ -2591,7 +2992,13 @@ async function handleSubmit(event) {
         const result = await submitExamAttemptCall({ lessonId: lesson.id, answers });
         const attempt = result.data?.attempt;
         if (!attempt?.id) throw new Error("تم تسليم الامتحان، لكن تعذر تحميل النتيجة.");
+        stopExamCountdown();
+        clearExamSession(lesson.id);
         state.examStartedLessonId = "";
+        state.examStartedAt = 0;
+        state.examSubmissionStartedAt = 0;
+        state.examAnswerDraft = {};
+        state.examSubmitConfirmed = false;
         state.examAttempt = attempt;
         state.examProgress = {
           lessonId: lesson.id,
@@ -2770,6 +3177,7 @@ async function handleSubmit(event) {
           questions: exam?.questions || [],
           examVersion: exam ? 1 : null,
           attemptLimit: exam?.attemptLimit || null,
+          timeLimitMinutes: exam?.timeLimitMinutes || 0,
           translationEnabled: data.translationEnabled === "on",
           sortOrder: existingLesson
             ? Number(existingLesson.sortOrder ?? Date.now())
@@ -2830,7 +3238,7 @@ async function handleSubmit(event) {
   } catch (error) {
     console.error(`AL BAYAN form submission failed (${form.dataset.form}).`, error);
     state.error = form.dataset.form === "code-login"
-      && ["auth/invalid-credential", "auth/user-not-found", "auth/wrong-password", "auth/invalid-email"].includes(error?.code)
+      && ["auth/invalid-credential", "auth/user-not-found", "auth/wrong-password", "auth/invalid-email", "functions/unauthenticated"].includes(error?.code)
       ? "كود الدخول غير صحيح أو لم يتم تفعيله لهذا الحساب."
       : form.dataset.form === "parent-code-login"
         && ["functions/unauthenticated", "functions/invalid-argument"].includes(error?.code)
@@ -2839,9 +3247,23 @@ async function handleSubmit(event) {
       ? "الرقم مستخدم بالفعل، استخدم رقمًا آخر. إذا كان الرقم جديدًا، تأكد من نشر قواعد Firestore المحدّثة."
       : form.dataset.form === "whatsapp-share" && error?.code === "permission-denied"
         ? "تعذر إضافة الرقم. تأكد من نشر قواعد Firestore الخاصة بالمشاركة."
+      : form.dataset.form === "chat" && state.nav === "chat" && !state.admin
+        && (["permission-denied", "firestore/permission-denied"].includes(error?.code)
+          || /missing or insufficient permissions/i.test(error?.message || ""))
+        ? "الكتابة في الشات العام متاحة للمشرف فقط."
       : messageFromError(error);
   } finally {
     state.busy = false;
+    if (form.dataset.form === "exam-attempt") {
+      const lesson = state.selectedLesson;
+      const deadline = state.examStartedAt + examDurationMinutes(lesson) * 60_000;
+      if (state.examStartedAt && state.examStartedLessonId === form.dataset.lesson
+        && examDurationMinutes(lesson) > 0 && Date.now() >= deadline) {
+        state.examTimedOut = true;
+        saveExamSession();
+      }
+      state.examSubmissionStartedAt = 0;
+    }
     render();
   }
 }
@@ -2856,6 +3278,7 @@ async function logout() {
   state.device = null;
   state.deviceError = "";
   state.modal = "";
+  state.logoutReturnModal = "";
   state.nav = "home";
   state.navHistory = [];
 }
@@ -3128,7 +3551,22 @@ async function clickAction(action, target, originalTarget) {
       listenChat();
       render();
       break;
-    case "logout": await logout(); break;
+    case "logout":
+      if (state.busy) break;
+      state.logoutReturnModal = state.modal;
+      state.modal = "logout-confirmation";
+      state.error = "";
+      render();
+      break;
+    case "confirm-logout":
+      if (state.modal !== "logout-confirmation" || state.busy) break;
+      state.busy = true;
+      state.error = "";
+      render();
+      await logout();
+      state.busy = false;
+      render();
+      break;
     case "back-page": goBack(); break;
     case "dismiss": state.error = ""; state.notice = ""; render(); break;
     case "profile": state.modal = "profile"; render(); break;
@@ -3246,7 +3684,15 @@ async function clickAction(action, target, originalTarget) {
       break;
     }
     case "close-modal":
+      if (state.modal === "logout-confirmation") {
+        state.modal = state.logoutReturnModal;
+        state.logoutReturnModal = "";
+        state.error = "";
+        render();
+        break;
+      }
       state.modal = "";
+      state.examSubmitConfirmed = false;
       state.whatsappShareDraft = null;
       state.editingCourseId = null;
       state.editingExternalPlatformId = null;
@@ -3265,7 +3711,8 @@ async function clickAction(action, target, originalTarget) {
       break;
     case "backdrop":
       if (originalTarget === target) {
-        state.modal = "";
+        state.modal = state.modal === "logout-confirmation" ? state.logoutReturnModal : "";
+        state.logoutReturnModal = "";
         state.whatsappShareDraft = null;
         state.editingCourseId = null;
         state.editingExternalPlatformId = null;
@@ -3410,9 +3857,55 @@ async function clickAction(action, target, originalTarget) {
         fail(new Error("استنفدت عدد المحاولات المسموح بها."));
         break;
       }
-      state.examStartedLessonId = lesson.id;
-      state.examAttempt = null;
+      state.error = "";
+      state.modal = "exam-start-confirmation";
       render();
+      break;
+    }
+    case "confirm-submit-exam": {
+      const lesson = state.selectedLesson;
+      if (state.modal !== "exam-submit-confirmation" || !lesson || state.admin
+        || lesson.id !== state.examStartedLessonId || state.busy) break;
+      const form = root.querySelector(".exam-attempt-form");
+      if (!form || form.dataset.lesson !== lesson.id) {
+        state.modal = "";
+        state.examSubmitConfirmed = false;
+        fail(new Error("تعذر استعادة نموذج الامتحان لإرساله."));
+        break;
+      }
+      state.modal = "";
+      state.examSubmitConfirmed = true;
+      render();
+      const restoredForm = root.querySelector(".exam-attempt-form");
+      if (!restoredForm || restoredForm.dataset.lesson !== lesson.id) {
+        state.examSubmitConfirmed = false;
+        fail(new Error("تعذر استعادة نموذج الامتحان لإرساله."));
+        break;
+      }
+      restoredForm.requestSubmit();
+      break;
+    }
+    case "confirm-start-exam": {
+      const lesson = state.selectedLesson;
+      if (state.modal !== "exam-start-confirmation" || !lesson || state.admin || lesson.examVersion !== 1) break;
+      const used = Number(state.examProgress?.attemptsUsed || 0);
+      if (used >= Number(lesson.attemptLimit || 1)) {
+        state.modal = "";
+        fail(new Error("استنفدت عدد المحاولات المسموح بها."));
+        break;
+      }
+      state.modal = "";
+      state.examStartedLessonId = lesson.id;
+      state.examStartedAt = Date.now();
+      state.examSubmissionStartedAt = 0;
+      state.examTimedOut = false;
+      state.examAttempt = null;
+      state.examAnswerDraft = {};
+      state.examSubmitConfirmed = false;
+      clearExamSession(lesson.id);
+      saveExamSession();
+      render();
+      startExamCountdown();
       break;
     }
     case "select-grading-exam":
@@ -3436,13 +3929,20 @@ async function clickAction(action, target, originalTarget) {
       render();
       break;
     case "back-courses":
-      state.selectedCourse = null; state.selectedChapterId = ""; state.selectedLesson = null; stopExamAttemptListener(); state.examProgress = null; state.examAttempt = null; state.examStartedLessonId = ""; listenLessons(null); render(); break;
+      stopExamCountdown();
+      state.selectedCourse = null; state.selectedChapterId = ""; state.selectedLesson = null; stopExamAttemptListener(); state.examProgress = null; state.examAttempt = null; state.examStartedLessonId = ""; state.examStartedAt = 0; state.examSubmissionStartedAt = 0; state.examTimedOut = false; state.examAnswerDraft = {}; state.examSubmitConfirmed = false; listenLessons(null); render(); break;
     case "back-lessons":
+      stopExamCountdown();
       state.selectedLesson = null;
       stopExamAttemptListener();
       state.examProgress = null;
       state.examAttempt = null;
       state.examStartedLessonId = "";
+      state.examStartedAt = 0;
+      state.examSubmissionStartedAt = 0;
+      state.examTimedOut = false;
+      state.examAnswerDraft = {};
+      state.examSubmitConfirmed = false;
       state.translationRequestVersion += 1;
       state.translatedLesson = null;
       render();
@@ -3488,6 +3988,7 @@ async function moderateStudent(uid, ban) {
 }
 
 function navigateTo(nav, remember = true, clearSupportTarget = true) {
+  stopExamCountdown();
   if (remember && state.nav !== nav) {
     state.navHistory.push(state.nav);
     if (state.navHistory.length > 20) state.navHistory.shift();
@@ -3499,6 +4000,11 @@ function navigateTo(nav, remember = true, clearSupportTarget = true) {
   state.examProgressLoading = false;
   state.examAttempt = null;
   state.examStartedLessonId = "";
+  state.examStartedAt = 0;
+  state.examSubmissionStartedAt = 0;
+  state.examTimedOut = false;
+  state.examAnswerDraft = {};
+  state.examSubmitConfirmed = false;
   if (state.admin && state.nav === "support" && clearSupportTarget) {
     state.supportTarget = "";
     state.chatText = "";
@@ -3539,15 +4045,20 @@ function navigateTo(nav, remember = true, clearSupportTarget = true) {
 
 function goBack() {
   if (state.nav === "learning" && state.selectedLesson) {
+    stopExamCountdown();
     state.selectedLesson = null;
     stopExamAttemptListener();
     state.examProgress = null;
     state.examAttempt = null;
     state.examStartedLessonId = "";
+    state.examStartedAt = 0;
+    state.examSubmissionStartedAt = 0;
+    state.examTimedOut = false;
     render();
     return;
   }
   if (state.nav === "learning" && state.selectedCourse) {
+    stopExamCountdown();
     state.selectedCourse = null;
     state.selectedChapterId = "";
     state.selectedLesson = null;
@@ -3555,6 +4066,9 @@ function goBack() {
     state.examProgress = null;
     state.examAttempt = null;
     state.examStartedLessonId = "";
+    state.examStartedAt = 0;
+    state.examSubmissionStartedAt = 0;
+    state.examTimedOut = false;
     listenLessons(null);
     render();
     return;
@@ -3573,7 +4087,15 @@ function goBack() {
 async function handleClick(event) {
   const navButton = event.target.closest("[data-nav]");
   if (navButton) {
-    navigateTo(navButton.dataset.nav);
+    const navigate = () => navigateTo(navButton.dataset.nav);
+    if (navButton.classList.contains("nav-item")
+      && navButton.dataset.nav !== state.nav
+      && window.matchMedia("(max-width: 760px)").matches
+      && typeof document.startViewTransition === "function") {
+      document.startViewTransition(navigate);
+    } else {
+      navigate();
+    }
     return;
   }
   const externalPlatformButton = event.target.closest("[data-platform-open]");
@@ -3607,11 +4129,16 @@ async function handleClick(event) {
   }
   const lessonButton = event.target.closest(".lesson-row[data-lesson]");
   if (lessonButton) {
+    stopExamCountdown();
     state.selectedLesson = state.lessons.find((lesson) => lesson.id === lessonButton.dataset.lesson) || null;
     stopExamAttemptListener();
     state.examProgress = null;
     state.examAttempt = null;
     state.examStartedLessonId = "";
+    state.examStartedAt = 0;
+    state.examSubmissionStartedAt = 0;
+    state.examTimedOut = false;
+    state.examAnswerDraft = {};
     if (state.selectedLesson?.type === "exam") {
       state.translatedLesson = null;
       state.translationRequestVersion += 1;
@@ -3650,6 +4177,11 @@ root.addEventListener("click", handleClick);
 root.addEventListener("submit", handleSubmit);
 root.addEventListener("change", (event) => {
   const target = event.target;
+  const examForm = target.closest("form[data-form='exam-attempt']");
+  if (examForm) {
+    state.examAnswerDraft = currentFormData(examForm);
+    saveExamSession();
+  }
   if (target.matches("[data-lesson-type]")) {
     updateLessonTypeFields(target.closest("form"));
   } else if (target.matches("[data-exam-type]")) {
@@ -3661,6 +4193,11 @@ root.addEventListener("change", (event) => {
   }
 });
 root.addEventListener("input", (event) => {
+  const examForm = event.target.closest("form[data-form='exam-attempt']");
+  if (examForm) {
+    state.examAnswerDraft = currentFormData(examForm);
+    saveExamSession();
+  }
   if (event.target.dataset.change === "search") {
     const selection = event.target.selectionStart;
     state.search = event.target.value;
